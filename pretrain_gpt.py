@@ -193,6 +193,13 @@ def loss_func(
         loss = torch.sum(losses * loss_mask)
 
         num_tokens = loss_mask.sum().clone().detach().to(torch.int)
+        import os as _osl
+        if _osl.environ.get('ZBV_DEBUG') == '1':
+            import torch.distributed as _dl
+            r = _dl.get_rank()
+            torch.save(output_tensor.detach().cpu(), f'/tmp/losses_rank{r}.pt')
+            print(f"[LOGITS rank{r}] losses sum={output_tensor.float().sum().item():.4f} "
+                  f"shape={tuple(output_tensor.shape)}", flush=True)
         report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
@@ -246,6 +253,12 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
         tokens, labels, loss_mask, attention_mask, position_ids, packed_seq_params = get_batch(data_iterator, vp_stage)
+        import os as _osl
+        if _osl.environ.get('ZBV_DEBUG') == '1':
+            import torch.distributed as _dl
+            tk = 'None' if tokens is None else f'sum={tokens.float().sum().item():.1f} first5={tokens.flatten()[:5].tolist()}'
+            lb = 'None' if labels is None else f'sum={labels.float().sum().item():.1f}'
+            print(f"[GETBATCH rank{_dl.get_rank()}] vp_stage={vp_stage} tokens[{tk}] labels[{lb}]", flush=True)
     timers('batch-generator').stop()
 
     with stimer:

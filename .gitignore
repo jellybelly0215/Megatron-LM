@@ -22,4 +22,15 @@ docs/_build
 docs/apidocs
 
 # Git worktrees
-.worktrees/
+.worktrees/# 대용량/실험 산출물
+zb_verify/
+zb_stress/
+traces/
+tmp/
+core.*
+*.pth
+*.log
+sweep*.csv
+sweep*.bak
+*_result.json
+compare_fusion_result.json

@@ -43,7 +43,7 @@ _DATA_PARALLEL_GROUP_GLOO = None
 # used for fp8 and moe training
 _TENSOR_AND_DATA_PARALLEL_GROUP = None
 
-### Expert-related parallel states
+# Expert-related parallel states
 # Naming convention:
 # _EXPERT prefix in group name means it's used for expert layer in MoE models.
 # _EXPERT_MODEL denotes expert parallelism which splits number of experts across the group.
@@ -69,7 +69,7 @@ _MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE = None
 _MPU_EXPERT_MODEL_PARALLEL_RANK = None
 _MPU_EXPERT_TENSOR_PARALLEL_WORLD_SIZE = None
 _MPU_EXPERT_TENSOR_PARALLEL_RANK = None
-### End of expert related parallel states
+# End of expert related parallel states
 
 _VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK = None
 _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE = None
@@ -161,7 +161,8 @@ def get_nccl_options(pg_name, nccl_comm_cfgs):
         # cga_cluster_size = 4, max_ctas = 32, min_ctas = 1
         # Default values may differ between GPU generations and NCCL versions.
         nccl_options = torch.distributed.ProcessGroupNCCL.Options(
-            is_high_priority_stream=nccl_comm_cfgs[pg_name].get("is_high_priority_stream", False)
+            is_high_priority_stream=nccl_comm_cfgs[pg_name].get(
+                "is_high_priority_stream", False)
         )
         if "cga_cluster_size" in nccl_comm_cfgs[pg_name]:
             nccl_options.config.cga_cluster_size = nccl_comm_cfgs[pg_name]["cga_cluster_size"]
@@ -200,14 +201,16 @@ def update_pg_timeout(
             if pg is None:
                 global _global_process_group_list
                 for group in _global_process_group_list:
-                    torch.distributed.distributed_c10d._set_pg_timeout(timeout, group)
+                    torch.distributed.distributed_c10d._set_pg_timeout(
+                        timeout, group)
             else:
                 torch.distributed.distributed_c10d._set_pg_timeout(timeout, pg)
         except Exception as e:
             logger.error(f"Error updating pg timeout: {e}")
             logger.error(f"Process group: {pg}")
             logger.error(f"Timeout: {timeout}")
-            logger.error(f"Global process group list: {_global_process_group_list}")
+            logger.error(
+                f"Global process group list: {_global_process_group_list}")
             raise e
 
 
@@ -380,7 +383,8 @@ def create_hierarchical_groups(
     """
 
     if not HAVE_EINOPS:
-        raise ImportError("einops is not installed. Please install it with `pip install einops`.")
+        raise ImportError(
+            "einops is not installed. Please install it with `pip install einops`.")
 
     hierarchical_groups = []
     hierarchical_groups_gloo = []
@@ -392,7 +396,7 @@ def create_hierarchical_groups(
             "(l s u) -> (l u) s",
             u=int(np.prod(hierarchical_group_sizes[:level])),
             s=hierarchical_group_sizes[level],
-            l=int(np.prod(hierarchical_group_sizes[level + 1 :])),
+            l=int(np.prod(hierarchical_group_sizes[level + 1:])),
         ).tolist()
         for sub_ranks in rearranged_ranks:
             sub_group = create_group(
@@ -414,8 +418,10 @@ def create_hierarchical_groups(
             if rank in sub_ranks:
                 hierarchical_groups.append(sub_group)
                 hierarchical_groups_gloo.append(sub_group_gloo)
-    assert rank not in ranks or len(hierarchical_groups) == len(hierarchical_group_sizes)
-    assert rank not in ranks or len(hierarchical_groups_gloo) == len(hierarchical_group_sizes)
+    assert rank not in ranks or len(
+        hierarchical_groups) == len(hierarchical_group_sizes)
+    assert rank not in ranks or len(
+        hierarchical_groups_gloo) == len(hierarchical_group_sizes)
     return hierarchical_groups, hierarchical_groups_gloo
 
 
@@ -432,11 +438,11 @@ def create_hybrid_dp_cp_groups(rank, ranks, pg_options):
     for group_size in group_sizes:
         for i in range(0, len(ranks), group_size):
             group = create_group(
-                ranks[i : i + group_size],
+                ranks[i: i + group_size],
                 pg_options=pg_options,
                 group_desc=f"HYBRID_DP_CP_GROUP_{group_size}",
             )
-            if rank in ranks[i : i + group_size]:
+            if rank in ranks[i: i + group_size]:
                 assert (
                     group_size not in hybrid_dp_cp_groups
                 ), f"Rank {rank} appears in multiple Hybrid DP CP groups of size {group_size}"
@@ -514,7 +520,8 @@ class RankGenerator(object):
                 the TP_DP group, the token should be 'tp-dp'.
         """
         mask = self.get_mask(self.order, token)
-        ranks = generate_masked_orthogonal_rank_groups(self.world_size, self.ordered_size, mask)
+        ranks = generate_masked_orthogonal_rank_groups(
+            self.world_size, self.ordered_size, mask)
         if self.rank_offset > 0:
             for rank_group in ranks:
                 for i in range(len(rank_group)):
@@ -560,8 +567,10 @@ def initialize_model_parallel(
     nccl_communicator_config_path: Optional[str] = None,
     distributed_timeout_minutes: int = 30,
     order: str = "tp-cp-ep-dp-pp",
-    get_embedding_ranks: Optional[Callable[[List[int], Optional[int]], List[int]]] = None,
-    get_position_embedding_ranks: Optional[Callable[[List[int], Optional[int]], List[int]]] = None,
+    get_embedding_ranks: Optional[Callable[[
+        List[int], Optional[int]], List[int]]] = None,
+    get_position_embedding_ranks: Optional[Callable[[
+        List[int], Optional[int]], List[int]]] = None,
     create_gloo_process_groups: bool = True,
     high_priority_stream_groups: Optional[List[str]] = None,
     sharp_enabled_group: Optional[str] = None,
@@ -717,7 +726,8 @@ def initialize_model_parallel(
             sharp_enabled_group = "dp"
         else:
             # Currently, only dp and dp_replica groups are supported for SHARP.
-            assert sharp_enabled_group in ["dp", "dp_replica"], "Invalid sharp_enabled_group"
+            assert sharp_enabled_group in [
+                "dp", "dp_replica"], "Invalid sharp_enabled_group"
             if sharp_enabled_group == "dp_replica":
                 assert (
                     num_distributed_optimizer_instances > 1
@@ -739,10 +749,12 @@ def initialize_model_parallel(
         local_world_size if local_world_size is not None else torch.distributed.get_world_size()
     )
 
-    model_size = tensor_model_parallel_size * pipeline_model_parallel_size * context_parallel_size
+    model_size = tensor_model_parallel_size * \
+        pipeline_model_parallel_size * context_parallel_size
 
     if world_size % model_size != 0:
-        raise RuntimeError(f"world_size ({world_size}) is not divisible by {model_size}")
+        raise RuntimeError(
+            f"world_size ({world_size}) is not divisible by {model_size}")
 
     data_parallel_size: int = world_size // model_size
 
@@ -774,7 +786,8 @@ def initialize_model_parallel(
     # Set is_high_priority_stream flag to the nccl_comm_cfgs if it is in high_priority_stream_groups
     high_priority_stream_groups = high_priority_stream_groups or []
     for pg_name in high_priority_stream_groups:
-        overwrite_nccl_comm_cfgs(nccl_comm_cfgs, pg_name, ("is_high_priority_stream", True))
+        overwrite_nccl_comm_cfgs(
+            nccl_comm_cfgs, pg_name, ("is_high_priority_stream", True))
 
     decoder_rank_generator = RankGenerator(
         tp=tensor_model_parallel_size,
@@ -790,7 +803,8 @@ def initialize_model_parallel(
     if expert_tensor_parallel_size is None:
         expert_tensor_parallel_size = tensor_model_parallel_size
     expert_tensor_model_pipeline_parallel_size = (
-        expert_tensor_parallel_size * expert_model_parallel_size * pipeline_model_parallel_size
+        expert_tensor_parallel_size * expert_model_parallel_size *
+        pipeline_model_parallel_size
     )
     expert_data_parallel_size = world_size // expert_tensor_model_pipeline_parallel_size
     if world_size % expert_tensor_model_pipeline_parallel_size != 0:
@@ -887,7 +901,7 @@ def initialize_model_parallel(
             # Create groups for intra-partial DP domain
             for i in range(num_distributed_optimizer_instances):
                 intra_partial_dp_ranks_with_cp = ranks_with_cp[
-                    (i * intra_partial_data_parallel_size) : (
+                    (i * intra_partial_data_parallel_size): (
                         (i + 1) * intra_partial_data_parallel_size
                     )
                 ]
@@ -947,7 +961,8 @@ def initialize_model_parallel(
             ), "Hybrid context parallel requires an even number of ranks"
             _HYBRID_DP_CP_GROUPS.update(
                 create_hybrid_dp_cp_groups(
-                    rank, ranks_with_cp, get_nccl_options("dp_cp", nccl_comm_cfgs)
+                    rank, ranks_with_cp, get_nccl_options(
+                        "dp_cp", nccl_comm_cfgs)
                 )
             )
         # TODO: Are gloo groups needed for hybrid cp?
@@ -985,7 +1000,8 @@ def initialize_model_parallel(
             _CONTEXT_PARALLEL_GROUP = group
             _CONTEXT_PARALLEL_GLOBAL_RANKS = ranks
         if hierarchical_context_parallel_sizes:
-            assert np.prod(hierarchical_context_parallel_sizes) == context_parallel_size
+            assert np.prod(
+                hierarchical_context_parallel_sizes) == context_parallel_size
             global _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS
             hierarchical_groups, _ = create_hierarchical_groups(
                 rank,
@@ -1122,7 +1138,8 @@ def initialize_model_parallel(
                 _PIPELINE_MODEL_PARALLEL_GROUP.append(group)
                 _PIPELINE_GLOBAL_RANKS.append(ranks)
             else:
-                _PIPELINE_MODEL_PARALLEL_GROUP = [_PIPELINE_MODEL_PARALLEL_GROUP, group]
+                _PIPELINE_MODEL_PARALLEL_GROUP = [
+                    _PIPELINE_MODEL_PARALLEL_GROUP, group]
                 _PIPELINE_GLOBAL_RANKS = [_PIPELINE_GLOBAL_RANKS, ranks]
 
         embedding_ranks = get_embedding_ranks(ranks)
@@ -1186,7 +1203,7 @@ def initialize_model_parallel(
         if rank in ranks:
             _TENSOR_AND_CONTEXT_PARALLEL_GROUP = group
 
-    ### Expert-related parallel groups initialization
+    # Expert-related parallel groups initialization
     # Build the expert model parallel group
     global _EXPERT_MODEL_PARALLEL_GROUP, _EXPERT_MODEL_PARALLEL_RANKS
     assert _EXPERT_MODEL_PARALLEL_GROUP is None, 'Expert parallel group is already initialized'
@@ -1298,7 +1315,8 @@ def initialize_model_parallel(
             hierarchical_groups, hierarchical_groups_gloo = create_hierarchical_groups(
                 rank,
                 ranks,
-                [intra_partial_expert_data_parallel_size, num_distributed_optimizer_instances],
+                [intra_partial_expert_data_parallel_size,
+                    num_distributed_optimizer_instances],
                 create_gloo_process_groups=create_gloo_process_groups,
                 pg_options=[
                     get_nccl_options("intra_ep_dp", nccl_comm_cfgs),
@@ -1327,7 +1345,7 @@ def initialize_model_parallel(
         else:
             _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = _EXPERT_DATA_PARALLEL_GROUP
             _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = _EXPERT_DATA_PARALLEL_GROUP_GLOO
-    ### End of expert related parallel groups initialization
+    # End of expert related parallel groups initialization
 
     # build the intra distributed optimizer instance group
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
@@ -1344,7 +1362,8 @@ def initialize_model_parallel(
             intra_dist_opt_instance_group = create_group(
                 intra_dist_opt_ranks,
                 timeout=timeout,
-                pg_options=get_nccl_options("intra_dist_opt_instance", nccl_comm_cfgs),
+                pg_options=get_nccl_options(
+                    "intra_dist_opt_instance", nccl_comm_cfgs),
                 group_desc="INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP",
             )
             if rank in intra_dist_opt_ranks:
@@ -1625,9 +1644,27 @@ def is_pipeline_first_stage(ignore_virtual=True, vp_stage=None):
 
 def is_pipeline_last_stage(ignore_virtual=True, vp_stage=None):
     """Return True if in the last pipeline-model-parallel stage, False otherwise."""
+    import os as _os
+    if _os.environ.get('PIPELINE_SCHEDULE') in ('zb_v', 'v_min', 'v_half'):
+        # ZB-V: loss(=진짜 last)는 물리 stage0 / chunk1(vp_stage==1).
+        # V자라 출력이 stage0으로 돌아옴. vp_stage 판정을 물리 stage와 무관하게 적용.
+        vp_size = get_virtual_pipeline_model_parallel_world_size()
+        if vp_size is None:
+            # ZB-V인데 VP 미설정이면 표준 폴백 (비정상 상황 방어)
+            return get_pipeline_model_parallel_rank() == (
+                get_pipeline_model_parallel_world_size() - 1
+            )
+        assert vp_size == 2, "ZB-V requires virtual_pipeline_model_parallel_size == 2"
+        if ignore_virtual:
+            # vp_stage 정보 없이 물리만으로는 ZB-V last 판정 불가.
+            # 관례상 ignore_virtual=True 호출은 "임의 chunk 기준 물리 위치"를 물음.
+            # ZB-V loss는 stage0에 있으므로, 물리 stage0을 last로 간주.
+            return get_pipeline_model_parallel_rank() == 0
+        assert vp_stage is not None, "vp_stage must be passed if virtual pipeline is enabled"
+        return get_pipeline_model_parallel_rank() == 0 and vp_stage == (vp_size - 1)
+
     if not ignore_virtual and get_virtual_pipeline_model_parallel_world_size() is not None:
         assert vp_stage is not None, "vp_stage must be passed if virtual pipeline is enabled"
-
         if vp_stage != (get_virtual_pipeline_model_parallel_world_size() - 1):
             return False
     return get_pipeline_model_parallel_rank() == (get_pipeline_model_parallel_world_size() - 1)
@@ -1803,7 +1840,7 @@ def get_tensor_and_context_parallel_rank():
         return 0
 
 
-### Expert-related parallel states functions
+# Expert-related parallel states functions
 def get_expert_model_parallel_group(check_initialized=True):
     """Get the expert-model-parallel group the caller rank belongs to."""
     if check_initialized:
@@ -2006,7 +2043,7 @@ def get_inter_distributed_optimizer_instance_group(check_initialized=True):
     return _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
 
 
-### End of expert-related functions region
+# End of expert-related functions region
 
 
 def _set_global_memory_buffer():
@@ -2123,7 +2160,8 @@ def destroy_model_parallel():
         )
         is not None
     ):
-        torch.distributed.destroy_process_group(_DATA_PARALLEL_GROUP_WITH_CP_GLOO)
+        torch.distributed.destroy_process_group(
+            _DATA_PARALLEL_GROUP_WITH_CP_GLOO)
     _DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
 
     # Destroy parallel state related to expert parallelism.
@@ -2162,7 +2200,8 @@ def destroy_model_parallel():
         )
         is not None
     ):
-        torch.distributed.destroy_process_group(_EXPERT_DATA_PARALLEL_GROUP_GLOO)
+        torch.distributed.destroy_process_group(
+            _EXPERT_DATA_PARALLEL_GROUP_GLOO)
     _EXPERT_DATA_PARALLEL_GROUP_GLOO = None
 
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
@@ -2176,7 +2215,8 @@ def destroy_model_parallel():
         )
         is not None
     ):
-        torch.distributed.destroy_process_group(_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO)
+        torch.distributed.destroy_process_group(
+            _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO)
     _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = None
 
     global _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP

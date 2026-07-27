@@ -77,7 +77,8 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
 
     for model_chunk in model:
         for param in model_chunk.parameters():
-            data_parallel_group = get_data_parallel_group_if_dtensor(param, data_parallel_group)
+            data_parallel_group = get_data_parallel_group_if_dtensor(
+                param, data_parallel_group)
             is_not_tp_duplicate = param_is_not_tensor_parallel_duplicate(param)
             if not is_not_tp_duplicate:
                 continue
@@ -105,7 +106,8 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
                         if not force_create_fp32_copy and hasattr(param, 'main_param'):
                             if getattr(param, 'main_param_sharded', False):
                                 if param.main_param is not None:
-                                    sharded_params_data.append(param.main_param)
+                                    sharded_params_data.append(
+                                        param.main_param)
                             else:
                                 params_data.append(param.main_param)
                         else:
@@ -119,7 +121,8 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
     dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device='cuda')
     if len(params_data) > 0:
         norm, _ = multi_tensor_applier(
-            multi_tensor_l2norm, dummy_overflow_buf, [params_data], False  # no per-parameter norm.
+            # no per-parameter norm.
+            multi_tensor_l2norm, dummy_overflow_buf, [params_data], False
         )
         norm_2 = norm * norm
     else:
@@ -172,10 +175,12 @@ def calc_params_l2_norm(model, force_create_fp32_copy=False):
     # Reduce norm across model parallel groups (dense and expert).
     # Dense params should sum across all model-parallel GPUs (tensor + pipeline).
     dense_reduce_group = mpu.get_model_parallel_group()
-    ranks_in_dense_reduce_group = torch.distributed.get_process_group_ranks(dense_reduce_group)
+    ranks_in_dense_reduce_group = torch.distributed.get_process_group_ranks(
+        dense_reduce_group)
     # Expert params should sum across all model-parallel GPUs (expert + tensor + pipeline).
     expert_reduce_group = mpu.get_expert_tensor_model_pipeline_parallel_group()
-    ranks_in_expert_reduce_group = torch.distributed.get_process_group_ranks(expert_reduce_group)
+    ranks_in_expert_reduce_group = torch.distributed.get_process_group_ranks(
+        expert_reduce_group)
 
     # If dense and expert reduce groups are the same, sum then reduce.
     if ranks_in_dense_reduce_group == ranks_in_expert_reduce_group:
@@ -210,7 +215,8 @@ def calc_dtensor_params_l2_norm(params):
             norm = torch.zeros((1,), dtype=torch.float32, device='cuda')
         else:
             norm, _ = multi_tensor_applier(
-                multi_tensor_l2norm, dummy_overflow_buf, [local_tensors], False  # no per-parameter norm.
+                # no per-parameter norm.
+                multi_tensor_l2norm, dummy_overflow_buf, [local_tensors], False
             )
         norm_2 = norm * norm
         for pg, placement in zip(
@@ -235,8 +241,10 @@ def calc_dtensor_params_l2_norm(params):
 
 def average_losses_across_data_parallel_group(losses):
     """Reduce a tensor of losses across all GPUs."""
-    averaged_losses = torch.cat([loss.clone().detach().view(1) for loss in losses])
-    torch.distributed.all_reduce(averaged_losses, group=mpu.get_data_parallel_group())
+    averaged_losses = torch.cat(
+        [loss.clone().detach().view(1) for loss in losses])
+    torch.distributed.all_reduce(
+        averaged_losses, group=mpu.get_data_parallel_group())
     averaged_losses = averaged_losses / mpu.get_data_parallel_group().size()
 
     return averaged_losses
@@ -252,7 +260,8 @@ def reduce_max_stat_across_model_parallel_group(stat: float) -> float | None:
     """
     if stat is None:
         stat = -1.0
-    stat = torch.tensor([stat], dtype=torch.float32, device=torch.cuda.current_device())
+    stat = torch.tensor([stat], dtype=torch.float32,
+                        device=torch.cuda.current_device())
     torch.distributed.all_reduce(
         stat, op=torch.distributed.ReduceOp.MAX, group=mpu.get_model_parallel_group()
     )
@@ -271,7 +280,8 @@ def logical_and_across_model_parallel_group(input: bool) -> bool:
         input = 1
     else:
         input = 0
-    input = torch.tensor([input], dtype=torch.int, device=torch.cuda.current_device())
+    input = torch.tensor([input], dtype=torch.int,
+                         device=torch.cuda.current_device())
     torch.distributed.all_reduce(
         input, op=torch.distributed.ReduceOp.MIN, group=mpu.get_model_parallel_group()
     )
@@ -290,7 +300,8 @@ def report_memory(name):
     if args.log_device_memory_used:
         string += f" | total device memory used: {torch.cuda.device_memory_used() / mega_bytes:.2f}"
     if mpu.get_data_parallel_rank() == 0:
-        print("[Rank {}] {}".format(torch.distributed.get_rank(), string), flush=True)
+        print("[Rank {}] {}".format(
+            torch.distributed.get_rank(), string), flush=True)
 
 
 def print_params_min_max_norm(optimizer, iteration):
@@ -348,7 +359,8 @@ def get_ltor_masks_and_position_ids(data,
     else:
         att_mask_batch = 1
     attention_mask = torch.tril(
-        torch.ones((att_mask_batch, seq_length, seq_length), device=data.device)
+        torch.ones((att_mask_batch, seq_length, seq_length),
+                   device=data.device)
     ).view(att_mask_batch, 1, seq_length, seq_length)
 
     # Loss mask.
@@ -359,7 +371,8 @@ def get_ltor_masks_and_position_ids(data,
         loss_mask[data == pad_token] = 0.0
 
     # Position ids.
-    position_ids = torch.arange(seq_length, dtype=torch.long, device=data.device)
+    position_ids = torch.arange(
+        seq_length, dtype=torch.long, device=data.device)
     position_ids = position_ids.unsqueeze(0).expand_as(data)
     # We need to clone as the ids will be modifed based on batch index.
     if reset_position_ids:
@@ -370,7 +383,8 @@ def get_ltor_masks_and_position_ids(data,
         for b in range(micro_batch_size):
 
             # Find indecies where EOD token is.
-            eod_index = position_ids[b, data[b] == eod_token] & position_ids[b, data[b] == pad_token]
+            eod_index = position_ids[b, data[b] ==
+                                     eod_token] & position_ids[b, data[b] == pad_token]
             # Detach indecies from positions if going to modify positions.
             if reset_position_ids:
                 eod_index = eod_index.clone()
@@ -381,10 +395,10 @@ def get_ltor_masks_and_position_ids(data,
                 i = eod_index[j]
                 # Mask attention loss.
                 if reset_attention_mask:
-                    attention_mask[b, 0, (i + 1) :, : (i + 1)] = 0
+                    attention_mask[b, 0, (i + 1):, : (i + 1)] = 0
                 # Reset positions.
                 if reset_position_ids:
-                    position_ids[b, (i + 1) :] -= i + 1 - prev_index
+                    position_ids[b, (i + 1):] -= i + 1 - prev_index
                     prev_index = i + 1
 
     # Convert attention mask to binary:
@@ -424,10 +438,27 @@ def is_last_rank():
     return _safe_get_rank() == (torch.distributed.get_world_size() - 1)
 
 
+def _is_loss_rank():
+    """Rank that holds the loss for logging.
+
+    Standard schedules: loss is at the last PP stage == last global rank.
+    ZB-V (V-shape): the true last stage is pp_rank0/chunk1, so the loss lives on
+    PP rank 0. is_last_rank() is global-rank based and cannot see this, which is
+    why lm-loss was missing from ZB-V logs (rank3 printed, rank0 held the data).
+    Only print_rank_last is redirected; is_last_rank() itself is left alone
+    because checkpointing.py relies on its global-rank meaning.
+    """
+    import os as _os
+    if _os.environ.get('PIPELINE_SCHEDULE') in ('zb_v', 'v_min', 'v_half'):
+        from megatron.core import parallel_state
+        return parallel_state.get_pipeline_model_parallel_rank() == 0
+    return is_last_rank()
+
+
 def print_rank_last(message):
     """If distributed is initialized, print only on last rank."""
     if torch.distributed.is_initialized() and torch.distributed.get_backend() != 'fake':
-        if is_last_rank():
+        if _is_loss_rank():
             print(message, flush=True)
     else:
         print(message, flush=True)
@@ -445,7 +476,8 @@ def is_first_or_last_pipeline_stage(vp_stage):
     if vp_stage is not None:
         ignore_virtual = False
     return (
-        mpu.is_pipeline_first_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
+        mpu.is_pipeline_first_stage(
+            ignore_virtual=ignore_virtual, vp_stage=vp_stage)
         or mpu.is_pipeline_last_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
     )
 
@@ -502,7 +534,8 @@ def get_blend_and_blend_per_split(args):
                 # weights), so split string if needed.
                 for split in ["train", "valid", "test"]:
                     if isinstance(per_split_data_args[split], str):
-                        per_split_data_args[split] = per_split_data_args[split].split()
+                        per_split_data_args[split] = per_split_data_args[split].split(
+                        )
 
                 blend_per_split = [
                     get_blend_from_list(per_split_data_args["train"]),
@@ -580,9 +613,10 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
             _broadcast(buf)
 
         if args.hybrid_context_parallel:
-            seq_len = torch.tensor(batch['tokens'].shape[0], dtype=torch.int32, device=torch.cuda.current_device())
+            seq_len = torch.tensor(
+                batch['tokens'].shape[0], dtype=torch.int32, device=torch.cuda.current_device())
             _broadcast(seq_len)
-            
+
         if args.pipeline_model_parallel_size == 1 or mtp_on_this_rank:
             _broadcast(batch['tokens'])
             _broadcast(batch['labels'])
@@ -610,12 +644,13 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
 
     else:
         if args.hybrid_context_parallel:
-            seq_len = torch.tensor(0, dtype=torch.int32, device=torch.cuda.current_device())
+            seq_len = torch.tensor(0, dtype=torch.int32,
+                                   device=torch.cuda.current_device())
             _broadcast(seq_len)
             shape = (seq_len.item())
         else:
             shape = (args.micro_batch_size, args.seq_length)
-            
+
         tokens = torch.empty(
             shape,
             dtype=torch.int64,
@@ -632,7 +667,8 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
             device=torch.cuda.current_device(),
         )
         if args.create_attention_mask_in_dataloader:
-            shape_attention_mask = (args.micro_batch_size, 1, args.seq_length, args.seq_length) if not args.hybrid_context_parallel else (1, 1, shape[0], shape[0])
+            shape_attention_mask = (args.micro_batch_size, 1, args.seq_length,
+                                    args.seq_length) if not args.hybrid_context_parallel else (1, 1, shape[0], shape[0])
             attention_mask = torch.empty(
                 shape_attention_mask,
                 dtype=torch.bool,
@@ -654,7 +690,7 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
             )
         else:
             max_seqlen = None
-        
+
         local_cp_size = torch.empty(
             1,
             dtype=torch.int32,
@@ -671,7 +707,8 @@ def get_batch_on_this_tp_rank(data_iterator, mtp_on_this_rank: bool = False):
             if n == 0:
                 cu_seqlens = torch.empty(0, dtype=torch.int32, device=dev)
             else:
-                cu_seqlens = torch.empty((args.micro_batch_size, n), dtype=torch.int32, device=dev)
+                cu_seqlens = torch.empty(
+                    (args.micro_batch_size, n), dtype=torch.int32, device=dev)
             _broadcast(cu_seqlens)
 
             return cu_seqlens if n > 0 else None
@@ -735,7 +772,7 @@ def to_empty_if_meta_device(module: torch.nn.Module, *, device: torch.device, re
     accidently overwrite buffers with precomputed values during construction. Given the
     goal is to only materialize those tensors on meta device, this function checks the
     device first and only move the tensor to the destination if it is not on meta device.
-   
+
     Args:
         module: The target module to apply this transformation.
         device: The desired device of the parameters

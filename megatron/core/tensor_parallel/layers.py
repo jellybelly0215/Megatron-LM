@@ -555,7 +555,27 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                     weight.main_grad = weight.get_main_grad()
                     torch.matmul(grad_output.t(), total_input, out=weight.main_grad)
                 else:
-                    if weight.main_grad.dtype == torch.float32:
+                    from megatron.core.zbpp_utils import WeightGradStore
+                    if WeightGradStore.split_bw():
+                        # wgrad GEMM을 즉시 실행하지 않고 큐로 지연 (W 패스에서 실행).
+                        # TP=1이라 total_input == input, all-gather 불필요 → 텐서 둘만 캡처.
+                        # GEMM 인자 순서(ti, go, main_grad)는 아래 비-split 경로와 동일 →
+                        # wgrad bit-identity 보장.
+                        if weight.main_grad.dtype == torch.float32:
+                            _accum = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32
+                        elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
+                            _accum = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16
+                        else:
+                            raise RuntimeError(
+                                "Unsupported gradient type for gradient accumulation fusion"
+                            )
+                        _w, _go, _ti = weight, grad_output.clone(), total_input.clone()
+                        WeightGradStore.put(
+                            _w,
+                            lambda async_op=False, _go=_go, _ti=_ti: (_go, _ti),
+                            lambda go, ti, _w=_w, _accum=_accum: _accum(ti, go, _w.main_grad),
+                        )
+                    elif weight.main_grad.dtype == torch.float32:
                         fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
                             total_input, grad_output, weight.main_grad
                         )

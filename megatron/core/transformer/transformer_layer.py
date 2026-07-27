@@ -179,7 +179,24 @@ def get_transformer_layer_offset(
 
                 num_layers_per_virtual_rank = num_layers_per_pipeline_rank // vp_size
                 total_virtual_chunks = num_layers // vp_size
-                offset = vp_stage * total_virtual_chunks + (pp_rank * num_layers_per_virtual_rank)
+
+                # ---- ZB-V V자 레이어 배치 ----
+                import os as _os
+                if _os.environ.get('PIPELINE_SCHEDULE') in ('zb_v', 'v_min', 'v_half'):
+                    # chunk0(vp0): 정방향, chunk1(vp1): 역방향
+                    #   chunk0 pp_rank r -> layer group r
+                    #   chunk1 pp_rank r -> layer group (2*pp - 1 - r)
+                    pp_size = config.pipeline_model_parallel_size
+                    assert vp_size == 2, "ZB-V requires virtual_pipeline_model_parallel_size == 2"
+                    if vp_stage == 0:
+                        group = pp_rank
+                    else:
+                        group = 2 * pp_size - 1 - pp_rank
+                    offset = group * num_layers_per_virtual_rank
+                else:
+                    offset = vp_stage * total_virtual_chunks + (
+                        pp_rank * num_layers_per_virtual_rank
+                    )
 
                 # Reduce the offset of embedding layer from the total layer number
                 if config.account_for_embedding_in_pipeline_split and not (
@@ -351,7 +368,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         )
 
         # [Module 6: BiasDropoutFusion]
-        self.cross_attn_bda = build_module(submodules.cross_attn_bda, config=self.config)
+        self.cross_attn_bda = build_module(
+            submodules.cross_attn_bda, config=self.config)
 
         # [Module 7: Pre MLP] Optional Layernorm before MLP
         self.pre_mlp_layernorm = submodules.pre_mlp_layernorm(
@@ -392,7 +410,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                     logging.WARNING,
                     f"Unknown MLP type: {type(submodules.mlp)}. Using default kwargs.",
                 )
-        self.mlp = build_module(submodules.mlp, config=self.config, **additional_mlp_kwargs)
+        self.mlp = build_module(
+            submodules.mlp, config=self.config, **additional_mlp_kwargs)
         if hasattr(self.mlp, 'set_layer_number'):
             self.mlp.set_layer_number(self.layer_number)
 
@@ -574,7 +593,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             FineGrainedActivationOffloadingInterface as off_interface,
         )
 
-        inference_context = deprecate_inference_params(inference_context, inference_params)
+        inference_context = deprecate_inference_params(
+            inference_context, inference_params)
 
         # Optional Input Layer norm
         if self.recompute_input_layernorm:
@@ -585,7 +605,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 )
         else:
             with off_interface(self.offload_attn_norm, hidden_states, "attn_norm") as hidden_states:
-                input_layernorm_output = apply_module(self.input_layernorm)(hidden_states)
+                input_layernorm_output = apply_module(
+                    self.input_layernorm)(hidden_states)
 
         if isinstance(input_layernorm_output, tuple):
             if len(input_layernorm_output) != 2:
@@ -656,7 +677,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             )
 
         # Optional Layer norm after self-attention
-        pre_cross_attn_layernorm_output = apply_module(self.pre_cross_attn_layernorm)(hidden_states)
+        pre_cross_attn_layernorm_output = apply_module(
+            self.pre_cross_attn_layernorm)(hidden_states)
 
         if isinstance(pre_cross_attn_layernorm_output, tuple):
             if len(pre_cross_attn_layernorm_output) != 2:
@@ -721,7 +743,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 )
         else:
             with off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm") as hidden_states:
-                pre_mlp_layernorm_output = apply_module(self.pre_mlp_layernorm)(hidden_states)
+                pre_mlp_layernorm_output = apply_module(
+                    self.pre_mlp_layernorm)(hidden_states)
 
         return pre_mlp_layernorm_output
 
@@ -747,7 +770,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         """
 
         # Optional Layer norm post the cross-attention.
-        pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(hidden_states)
+        pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(
+            hidden_states)
 
         if isinstance(pre_mlp_layernorm_output, tuple):
             if len(pre_mlp_layernorm_output) != 2:
@@ -799,7 +823,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 )
         elif should_chunk_mlp_for_prefill:
             # Chunk input along sequence dimension
-            num_chunks = min(self.config.mlp_chunks_for_prefill, pre_mlp_layernorm_output.shape[0])
+            num_chunks = min(self.config.mlp_chunks_for_prefill,
+                             pre_mlp_layernorm_output.shape[0])
             chunks = pre_mlp_layernorm_output.chunk(num_chunks, dim=0)
 
             # Compute outputs for each chunk
@@ -808,14 +833,16 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             # Aggregate chunk outputs
             mlp_output = torch.cat([out for out, _ in outputs], dim=0)
             bias_chunks = [bias for _, bias in outputs if bias is not None]
-            bias_output = torch.stack(bias_chunks, dim=0).sum(dim=0) if bias_chunks else None
+            bias_output = torch.stack(bias_chunks, dim=0).sum(
+                dim=0) if bias_chunks else None
             mlp_output_with_bias = (mlp_output, bias_output)
         else:
             if using_fused_tp_inference_kernel:
                 # Set the residual for fused reduce-scatter + add + layer-norm + all-gather
                 # operation in MLP's fc2.
                 self._set_fc2_residual(residual)
-            mlp_output_with_bias = self.mlp(pre_mlp_layernorm_output, padding_mask=padding_mask)
+            mlp_output_with_bias = self.mlp(
+                pre_mlp_layernorm_output, padding_mask=padding_mask)
 
         nvtx_range_pop(suffix="mlp")
 
@@ -832,7 +859,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 # recomputed in backward pass. For example, the router path and the shared expert
                 # path. So only register in one path is risky.
                 for tensor in mlp_output_with_bias:
-                    self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(tensor)
+                    self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(
+                        tensor)
             return list(mlp_output_with_bias) + [residual]
         else:
             return self._forward_post_mlp(mlp_output_with_bias, residual)
@@ -912,7 +940,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         Returns:
             ShardedStateDict: A dictionary containing the sharded state of the transformer layer.
         """
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        sharded_state_dict = super().sharded_state_dict(
+            prefix, sharded_offsets, metadata)
         prefixed_map = {
             f'{prefix}{k}': f'{prefix}{v}'
             for k, v in self.submodules_config.sharded_state_dict_keys_map.items()
@@ -1089,7 +1118,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             "For inference cuda graph, please use cuda_graph_impl=local instead."
         )
 
-        cuda_graph_output = list(super()._te_cuda_graph_replay(*args, **kwargs))
+        cuda_graph_output = list(
+            super()._te_cuda_graph_replay(*args, **kwargs))
 
         if kwargs.get('context') is not None:
             context = cuda_graph_output.pop()
@@ -1100,7 +1130,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             or (self.is_moe_layer and CudaGraphScope.moe in self.config.cuda_graph_scope)
         ):
             # CUDA Graph captures the whole MLP/MoE part. CUDA Graph output is the layer output.
-            assert len(cuda_graph_output) == 1, "CUDA Graph output should be the layer output."
+            assert len(
+                cuda_graph_output) == 1, "CUDA Graph output should be the layer output."
             output = cuda_graph_output.pop()
             assert (
                 not self.config.overlap_moe_expert_parallel_comm
@@ -1121,7 +1152,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
 
             if CudaGraphScope.moe_preprocess in self.config.cuda_graph_scope:
                 # CUDA graph output is [hidden_states, probs] + attributes outputs.
-                (hidden_states, probs), attr_outputs = cuda_graph_output[:2], cuda_graph_output[2:]
+                (hidden_states,
+                 probs), attr_outputs = cuda_graph_output[:2], cuda_graph_output[2:]
                 valid_cudagraph_attrs = self.mlp.token_dispatcher.valid_cudagraph_attrs
                 assert len(attr_outputs) == len(
                     valid_cudagraph_attrs
@@ -1154,7 +1186,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             # and should be skipped here.
             if self.config.overlap_moe_expert_parallel_comm:
                 probs, routing_map = self.mlp.route(hidden_states)
-                hidden_states, probs = self.mlp.preprocess(hidden_states, probs, routing_map)
+                hidden_states, probs = self.mlp.preprocess(
+                    hidden_states, probs, routing_map)
                 nvtx_range_pop(suffix="mlp")
                 return residual, hidden_states, probs, shared_expert_output
             mlp_output_with_bias = self.mlp(hidden_states)
@@ -1170,7 +1203,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         else:
             # If EP overlap is enabled, needs to return same outputs as submodule.attn
             if self.config.overlap_moe_expert_parallel_comm:
-                assert len(cuda_graph_output) == 1, "CUDA Graph output should be the layer output."
+                assert len(
+                    cuda_graph_output) == 1, "CUDA Graph output should be the layer output."
                 residual = cuda_graph_output.pop()
                 if not self.is_moe_layer:
                     return residual, None, None, None
@@ -1184,9 +1218,11 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                         )
                     hidden_states, residual = hidden_states
 
-                shared_expert_output = self.mlp.shared_experts_compute(hidden_states)
+                shared_expert_output = self.mlp.shared_experts_compute(
+                    hidden_states)
                 probs, routing_map = self.mlp.route(hidden_states)
-                hidden_states, probs = self.mlp.preprocess(hidden_states, probs, routing_map)
+                hidden_states, probs = self.mlp.preprocess(
+                    hidden_states, probs, routing_map)
                 return residual, hidden_states, probs, shared_expert_output
 
             # CUDA Graph does not capture the MLP/MoE part at all.
@@ -1195,7 +1231,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
 
     def _get_te_cuda_graph_replay_args(self, *args, **kwargs):
         """Helper function to get tensor arguments for TE CUDA graph."""
-        cudagraph_args, cudagraph_kwargs = super()._get_te_cuda_graph_replay_args(*args, **kwargs)
+        cudagraph_args, cudagraph_kwargs = super(
+        )._get_te_cuda_graph_replay_args(*args, **kwargs)
 
         assert (
             len(cudagraph_args) == 1
@@ -1230,7 +1267,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                         else:
                             cudagraph_args.append(
                                 get_zero_attention_mask(
-                                    hidden_states.size(0), hidden_states.size(1)
+                                    hidden_states.size(
+                                        0), hidden_states.size(1)
                                 )
                             )
                     elif k != 'is_first_microbatch':
@@ -1245,7 +1283,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                     hidden_states.size(0), hidden_states.size(1)
                 )
         except ImportError:
-            raise RuntimeError("CUDAGraph requires TransformerEngine, but not installed")
+            raise RuntimeError(
+                "CUDAGraph requires TransformerEngine, but not installed")
         return tuple(cudagraph_args), cudagraph_kwargs
 
     def _should_call_local_cudagraph(self, *args, **kwargs):
@@ -1275,7 +1314,8 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 # it can happen that non-decode steps have a token count greater than the max
                 # supported cuda graph token count. In that case this flag will be set to
                 # False by initialize_attention, and we should not use cuda graphs.
-                using_cuda_graph = kwargs['inference_context'].using_cuda_graph_this_step()
+                using_cuda_graph = kwargs['inference_context'].using_cuda_graph_this_step(
+                )
             if using_cuda_graph:
                 return True
         return False
@@ -1355,13 +1395,15 @@ class MoETransformerLayer(TransformerLayer):
                 )
         elif mode == 'full':
             self.use_partial_cudagraphs = False
-            self.mlp.fwd_execution_map = ["route", "expert_compute", "postprocess"]
+            self.mlp.fwd_execution_map = [
+                "route", "expert_compute", "postprocess"]
             assert hasattr(self, 'cudagraph_manager'), (
                 "MoETransformerLayer missing full cudagraph_manager; "
                 "expected it to be created at __init__ with scope = [] "
             )
         else:
-            raise ValueError(f"Unknown MoE cudagraph mode: {mode}, expected 'full' or 'partial'")
+            raise ValueError(
+                f"Unknown MoE cudagraph mode: {mode}, expected 'full' or 'partial'")
 
     def create_mcore_cudagraph_manager(self, config):
         """
@@ -1392,7 +1434,8 @@ class MoETransformerLayer(TransformerLayer):
         """
 
         self.mlp.fwd_execution_map = "route"
-        pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(hidden_states)
+        pre_mlp_layernorm_output = self._forward_pre_mlp_layernorm(
+            hidden_states)
         if isinstance(pre_mlp_layernorm_output, tuple):
             if len(pre_mlp_layernorm_output) != 2:
                 raise ValueError(
@@ -1460,7 +1503,8 @@ class MoETransformerLayer(TransformerLayer):
             setattr(self.mlp.token_dispatcher, name, attr)
 
         self.mlp.fwd_execution_map = "postprocess"
-        output = self.mlp(None, intermediate_tensors=(output, shared_expert_output))
+        output = self.mlp(None, intermediate_tensors=(
+            output, shared_expert_output))
         return self._forward_post_mlp((output, mlp_bias), residual)
 
     def _forward_mlp(self, hidden_states, inference_context=None, padding_mask=None):
@@ -1494,7 +1538,8 @@ class MoETransformerLayer(TransformerLayer):
             for name, attr in self.token_dispatcher_attrs.items():
                 setattr(self.mlp.token_dispatcher, name, attr)
 
-            expert_output, mlp_bias = self._forward_mlp_expert_compute(hidden_states, probs)
+            expert_output, mlp_bias = self._forward_mlp_expert_compute(
+                hidden_states, probs)
             return self._forward_mlp_postprocess(
                 residual, expert_output, shared_expert_output, mlp_bias
             )
