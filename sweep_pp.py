@@ -67,7 +67,20 @@ ZBH_POLICIES = ['zb_h1', 'zb_h2']   # non-VP, vp=0 (N/A)
 ZBV_POLICY = 'zb_v'                  # fixed VP=2
 ZBV_VP = 2
 VSHAPE_POLICIES = ['v_min', 'v_half']
+# Chimera (Li & Hoefler, SC'21): bidirectional pipelines, TWO MODEL REPLICAS.
+#  - Condition is layers % PP == 0 only, NOT layers % (PP*2) like the V-shape
+#    family: a chimera chunk is a FULL pipeline stage, not half of one. Chimera
+#    is therefore the only 2-chunk policy that can run 'small' (12 layers).
+#  - M % PP == 0 is required (the basic scheduling unit is D microbatches, split
+#    D/2 down + D/2 up); the grid already enforces that for every policy.
+#  - Costs 2*M_theta weights (paper Table 2), so expect more OOM at large
+#    configs. That is the scheme's stated trade-off, not an implementation bug.
+CHIMERA_POLICY = 'chimera'
+CHIMERA_VP = 2
 ZB_POLICIES = set(ZBH_POLICIES) | {ZBV_POLICY}
+
+# Policies this invocation should (re)run; None = the whole grid.
+RERUN_POLICIES = None
 
 ITER_RE = re.compile(r'elapsed time per iteration \(ms\):\s*([\d.]+)')
 MEM_RE = re.compile(r'max allocated:\s*([\d.]+)')
@@ -102,6 +115,10 @@ def cells():
                     yield (model, seq, mbs, gbs, M, ZBV_POLICY, ZBV_VP)
                     for pol in VSHAPE_POLICIES:              # ← 추가: v_min, v_half
                         yield (model, seq, mbs, gbs, M, pol, ZBV_VP)
+                # Chimera: weaker layer condition, so NOT nested in the block
+                # above -- it also covers models where layers % (PP*2) != 0.
+                if layers % PP == 0:
+                    yield (model, seq, mbs, gbs, M, CHIMERA_POLICY, CHIMERA_VP)
                 for pol in VP_POLICIES:
                     for vp in vps:
                         yield (model, seq, mbs, gbs, M, pol, vp)
@@ -152,6 +169,15 @@ def build_cmd(model, seq, mbs, gbs, pol, vp, a):
     if pol in VP_POLICIES:
         cmd += ['--num-layers-per-virtual-pipeline-stage',
                 str(c['layers'] // (PP * vp))]
+    elif pol == CHIMERA_POLICY:
+        # Must be --num-virtual-stages-per-pipeline-rank, NOT
+        # --num-layers-per-virtual-pipeline-stage. The latter derives
+        # vp_size = layers // (PP * n), which cannot express vp=2 when
+        # layers % (PP*2) != 0 (small: 12 layers -> n would be 1.5). It is also
+        # the wrong quantity: a chimera chunk holds layers//PP, and
+        # get_num_layers_to_build already overrides that. Every verified chimera
+        # run used this flag.
+        cmd += ['--num-virtual-stages-per-pipeline-rank', str(CHIMERA_VP)]
     elif pol in (ZBV_POLICY, *VSHAPE_POLICIES):
         cmd += ['--num-layers-per-virtual-pipeline-stage',
                 str(c['layers'] // (PP * ZBV_VP))]
@@ -161,7 +187,7 @@ def build_cmd(model, seq, mbs, gbs, pol, vp, a):
 def vp_field(pol, vp):
     """CSV vp value: numeric for chunked policies (interleaved/looped_bfs/zb_v),
     empty for single-chunk policies (gpipe/1f1b/zb_h1/zb_h2)."""
-    if pol in VP_POLICIES or pol in (ZBV_POLICY, *VSHAPE_POLICIES):
+    if pol in VP_POLICIES or pol in (ZBV_POLICY, *VSHAPE_POLICIES, CHIMERA_POLICY):
         return vp
     return ''
 
@@ -179,6 +205,18 @@ def _cleanup_workers():
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
+
+
+def _gpu_alive():
+    """NVML이 살아 있고 GPU가 보이는지. 컨테이너가 device cgroup 권한을 잃으면
+    nvidia-smi가 'Failed to initialize NVML'로 실패하고, 이후 모든 셀이 초기화
+    단계에서 죽어 ERROR로 기록된다 (실측: 130여 셀이 4분에 소진)."""
+    try:
+        out = subprocess.run(['nvidia-smi', '--query-gpu=index', '--format=csv,noheader'],
+                             capture_output=True, text=True, timeout=15)
+        return out.returncode == 0 and out.stdout.strip() != ''
+    except Exception:
+        return False
 
 
 def run_cell(model, seq, mbs, gbs, pol, vp, a):
@@ -278,17 +316,37 @@ def main():
     total = len(all_cells)
     print(f"total cells: {total} | already done: {len(done)}", flush=True)
     for i, (model, seq, mbs, gbs, M, pol, vp) in enumerate(all_cells, 1):
-        if pol not in VSHAPE_POLICIES:      # ← 추가: v_min/v_half만 실행
+        # Scope of this run: the three policies whose median_ms carried the
+        # per-iteration schedule-generation cost (up to 1.2 s at M=64, now
+        # cached via lru_cache), plus the new chimera rows. The other six never
+        # called the cached builders, so their numbers stand.
+        # Set to None to run the full grid again.
+        if RERUN_POLICIES is not None and pol not in RERUN_POLICIES:
             continue
         key = (model, str(seq), str(gbs), str(mbs), pol,
                str(vp_field(pol, vp)))
         if key in done:
             continue
         tag = f"{model} seq{seq} gbs{gbs} mbs{mbs} M{M} {pol}" + (
-            f" vp{vp}" if (pol in VP_POLICIES or pol in (ZBV_POLICY, *VSHAPE_POLICIES)) else "")
+            f" vp{vp}" if vp_field(pol, vp) != '' else "")
         print(f"\n[{i}/{total}] {tag}", flush=True)
         row = run_cell(model, seq, mbs, gbs, pol, vp, a)
         w.writerow(row)
+        f.flush()
+        print(
+            f"   -> {row['status']} median={row['median_ms']} peak={row['peak_MB']}", flush=True)
+
+        # OOM은 정당한 결과이므로 세지 않는다. ERROR 연속은 셀 문제가 아니라 환경
+        # 붕괴(NVML 사망, GPU 점유 잔존)의 신호다.
+        if row['status'] == 'ERROR':
+            consecutive_err += 1
+            if consecutive_err >= 3 or not _gpu_alive():
+                print(f"ABORT after {consecutive_err} consecutive ERROR "
+                      f"(gpu_alive={_gpu_alive()}). Remaining cells would be "
+                      f"recorded as bogus failures.", flush=True)
+                break
+        else:
+            consecutive_err = 0
         f.flush()
         print(
             f"   -> {row['status']} median={row['median_ms']} peak={row['peak_MB']}", flush=True)

@@ -182,10 +182,19 @@ def get_transformer_layer_offset(
 
                 # ---- ZB-V V자 레이어 배치 ----
                 import os as _os
-                if _os.environ.get('PIPELINE_SCHEDULE') in ('zb_v', 'v_min', 'v_half'):
-                    # chunk0(vp0): 정방향, chunk1(vp1): 역방향
-                    #   chunk0 pp_rank r -> layer group r
-                    #   chunk1 pp_rank r -> layer group (2*pp - 1 - r)
+                _sched = _os.environ.get('PIPELINE_SCHEDULE')
+                if _sched == 'chimera':
+                    # Mirror layout, NOT V layout. chunk0 = replica0 stage r,
+                    # chunk1 = replica1 stage (d-1-r). Both are full stages, so the
+                    # unit is num_layers_per_pipeline_rank (= L/d), NOT
+                    # num_layers_per_virtual_rank (= L/(d*vp)) which the V-shape
+                    # branch below uses.
+                    pp_size = config.pipeline_model_parallel_size
+                    assert vp_size == 2, "Chimera requires vp_size == 2"
+                    stage = pp_rank if vp_stage == 0 else (
+                        pp_size - 1 - pp_rank)
+                    offset = stage * num_layers_per_pipeline_rank
+                elif _sched in ('zb_v', 'v_min', 'v_half'):
                     pp_size = config.pipeline_model_parallel_size
                     assert vp_size == 2, "ZB-V requires virtual_pipeline_model_parallel_size == 2"
                     if vp_stage == 0:

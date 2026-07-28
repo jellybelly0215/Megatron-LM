@@ -299,11 +299,12 @@ def get_forward_backward_func(pp_size: Optional[int] = None, vp_size: Optional[i
 
     if pp_size > 1:
         _sched = os.environ.get('PIPELINE_SCHEDULE', '1f1b')
-        if _sched in ('zb_h1', 'zb_h2'):
+        if _sched == 'chimera':
+            forward_backward_func = forward_backward_chimera_pipelining
+        elif _sched in ('zb_h1', 'zb_h2'):
             forward_backward_func = partial(
                 forward_backward_zb_pipelining, zb_policy=_sched)
         elif _sched == 'zb_v':
-            # ZB-V: VP=2 필수. vp_size 체크보다 먼저 (VP=2라 vp_size is not None임).
             forward_backward_func = forward_backward_zbv_pipelining
         elif _sched in ('v_min', 'v_half'):
             forward_backward_func = partial(forward_backward_vshape_pipelining,
@@ -312,6 +313,17 @@ def get_forward_backward_func(pp_size: Optional[int] = None, vp_size: Optional[i
             forward_backward_func = forward_backward_pipelining_with_interleaving
         else:
             forward_backward_func = forward_backward_pipelining_without_interleaving
+
+        # Falling through to a stock executor is the zb_h2/zb_h2_exec failure mode:
+        # a different schedule runs, nothing errors, the measurement is silently
+        # wrong. Assert instead of trusting the chain above.
+        assert not (
+            _sched in ('zb_h1', 'zb_h2', 'zb_v', 'v_min', 'v_half', 'chimera')
+            and forward_backward_func in (
+                forward_backward_pipelining_with_interleaving,
+                forward_backward_pipelining_without_interleaving)
+        ), (f"PIPELINE_SCHEDULE={_sched!r} fell through to the stock executor "
+            f"({forward_backward_func.__name__}); its custom routing branch is missing")
     else:
         forward_backward_func = forward_backward_no_pipelining
     return forward_backward_func
@@ -3678,6 +3690,420 @@ def forward_backward_vshape_pipelining(
         finish_embedding_wgrad_compute(
             config, embedding_module, p2p_communicator.is_pp_last_stage, tp_group
         )
+        config.finalize_model_grads_func(
+            model,
+            total_num_tokens if config.calculate_per_token_loss else None,
+            pg_collection=pg_collection,
+            force_all_reduce=force_all_reduce,
+        )
+
+    if config.timers is not None:
+        config.timers('forward-backward').stop()
+
+    return forward_data_store
+
+# ============================================================================
+# APPEND THIS TO THE END OF megatron/core/pipeline_parallel/schedules.py
+# ============================================================================
+# Chimera (Li & Hoefler, SC'21): bidirectional pipelines, comm-node-driven.
+#
+# RELATION TO THE EXISTING EXECUTORS
+#   Structurally this is forward_backward_vshape_pipelining MINUS two things and
+#   PLUS one:
+#     - no W nodes            (Chimera does not split the backward)
+#     - no V-vertex handoff   (each replica's loss is on its own last stage, so
+#                              the forward->backward turn is an ordinary local
+#                              one, not a chunk0->chunk1 handoff)
+#     + a microbatch router   (see below)
+#   The (chunk, fwd) -> wire-direction table is IDENTICAL to ZB-V, so
+#   _zbv_dir_groups (the 4 direction-split PGs) is reused unchanged.
+#
+#   forward_backward_zbv_pipelining and forward_backward_vshape_pipelining are
+#   NOT touched: their measurements stay reproducible.
+#
+# WHY THE ROUTER
+#   A microbatch is processed by exactly ONE replica, but by TWO ranks: replica0
+#   reads mb tokens on rank0/chunk0 and computes its loss on rank(d-1)/chunk0.
+#   Those two ranks visit the chunks in different orders --
+#       rank0   : F0.0 F0.1 F1.2 F1.3 ...
+#       rank d-1: F1.2 F1.3 F0.0 F0.1 ...
+#   -- so a plain sequential iterator hands rank0/chunk0 stream items {0,1} and
+#   rank(d-1)/chunk0 items {2,3}: the labels no longer belong to the tokens.
+#   Nothing crashes; the loss is simply wrong. _ChimeraBatchRouter indexes the
+#   stream by GLOBAL microbatch id instead, which both ranks agree on because
+#   (DP=1, same seed, same sampler) they see the same stream.
+#
+# LOGGED LOSS IS CURRENTLY HALF -- KNOWN GAP
+#   Chimera has two loss stages (rank0/chunk1 and rank(d-1)/chunk0), each holding
+#   M/2 microbatches, and training_step divides by num_microbatches. So each of
+#   the two ranks reports half of the true average and print_rank_last shows
+#   rank0's half. Gradients are unaffected (they go through the stage-replica
+#   all-reduce in chimera_replica.py), so wgrad verification is still valid.
+#   Fixing the log needs a SUM across {0, d-1} in training_step's loss reduction.
+
+
+class _ChimeraBatchRouter:
+    """Serves the underlying data stream by GLOBAL microbatch id.
+
+    Passed to forward_step as the data_iterator for BOTH chunks; the executor
+    calls select(mb) immediately before each forward. Items are pulled from the
+    base iterator lazily and cached, so the stream is consumed in order and each
+    item exactly once. drain() at the end of the iteration guarantees the base
+    iterator advances by exactly num_microbatches, keeping the next iteration
+    aligned with the other rank.
+    """
+
+    def __init__(self, base_iterator, num_microbatches):
+        # None on ranks that hold neither an embedding nor a loss head: megatron
+        # does not build a data iterator for them, and pretrain_gpt's get_batch
+        # returns early before touching it. The router must tolerate that.
+        self._base = base_iterator
+        self._M = num_microbatches
+        self._cache = {}
+        self._cursor = 0
+        self._want = None
+
+    def select(self, mb):
+        assert 0 <= mb < self._M, f"microbatch {mb} out of range [0,{self._M})"
+        self._want = mb
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        assert self._base is not None, (
+            "chimera: this rank has no data iterator, but forward_step asked for "
+            "a batch. The first/last-stage gate is wrong -- a middle rank is "
+            "being treated as a loss or embedding stage."
+        )
+        assert self._want is not None, (
+            "chimera: data requested without select(); the executor must call "
+            "router.select(mb) before every forward_step"
+        )
+        mb = self._want
+        self._want = None
+        while self._cursor <= mb:
+            self._cache[self._cursor] = next(self._base)
+            self._cursor += 1
+        return self._cache[mb]
+
+    def drain(self):
+        """Consume any microbatches this rank never asked for.
+
+        Ranks 0 and d-1 request all M (each holds one embedding and one loss
+        head), so this is normally a no-op; it exists so a future change in
+        who-reads-what cannot desynchronise the two streams. Ranks with no
+        iterator have nothing to drain.
+        """
+        if self._base is None:
+            return
+        while self._cursor < self._M:
+            next(self._base)
+            self._cursor += 1
+        self._cache.clear()
+        self._want = None
+
+
+def forward_backward_chimera_pipelining(
+    *,
+    forward_step_func,
+    data_iterator,
+    model,
+    num_microbatches: int,
+    seq_length: int,
+    micro_batch_size: int,
+    decoder_seq_length=None,
+    forward_only: bool = False,
+    collect_non_loss_data: bool = False,
+    first_val_step=None,
+    adjust_tensor_shapes_fn=None,
+    p2p_communicator=None,
+    pg_collection=None,
+    force_all_reduce=False,
+):
+    """Chimera executor (PP even >= 4, VP == 2, two model replicas)."""
+    from megatron.core.pipeline_parallel.chimera_schedule import build_chimera_schedule
+    from megatron.core.pipeline_parallel.chimera_replica import (
+        eager_chunk, eager_sync_enabled, start_eager_sync)
+
+    assert isinstance(model, list) and len(model) == 2, \
+        "Chimera (f=1) expects exactly 2 model chunks (VP=2)"
+    assert isinstance(data_iterator, list) and len(data_iterator) == 2, \
+        "Chimera expects 2 data iterators"
+
+    config = get_model_config(model[0])
+
+    # ---- setup (same shape as the other comm-node-driven executors) ----
+    if p2p_communicator is None and pg_collection is None:
+        p2p_communicator = P2PCommunicator(
+            pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
+        )
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        cp_group = parallel_state.get_context_parallel_group()
+        cp_size = cp_group.size()
+        pg_collection = ProcessGroupCollection()
+        pg_collection.tp = tp_group
+        pg_collection.pp = parallel_state.get_pipeline_model_parallel_group()
+        pg_collection.embd = parallel_state.get_embedding_group(
+            check_initialized=False)
+        pg_collection.pos_embd = parallel_state.get_position_embedding_group(
+            check_initialized=False)
+        pg_collection.cp = cp_group
+        pg_collection.dp_cp = parallel_state.get_data_parallel_group(
+            with_context_parallel=True, partial_data_parallel=False
+        )
+    else:
+        tp_group = pg_collection.tp
+        cp_group = pg_collection.cp
+        cp_size = cp_group.size()
+
+    if config.finalize_model_grads_func is not None and not forward_only:
+        embedding_module = clear_embedding_activation_buffer(
+            config, model, p2p_communicator.is_pp_last_stage
+        )
+
+    if config.timers is not None:
+        config.timers('forward-backward',
+                      log_level=1).start(barrier=config.barrier_with_L1_time)
+
+    no_sync_func = config.no_sync_func
+    if isinstance(no_sync_func, list):
+        def multi_no_sync():
+            stack = contextlib.ExitStack()
+            for f in config.no_sync_func:
+                stack.enter_context(f())
+            return stack
+        no_sync_func = multi_no_sync
+    if no_sync_func is None:
+        no_sync_func = contextlib.nullcontext
+    no_sync_context = None
+
+    def disable_grad_sync():
+        nonlocal no_sync_context
+        if no_sync_context is None:
+            no_sync_context = no_sync_func()
+            no_sync_context.__enter__()
+
+    def enable_grad_sync():
+        nonlocal no_sync_context
+        if no_sync_context is not None:
+            no_sync_context.__exit__(None, None, None)
+            no_sync_context = None
+
+    disable_grad_sync()
+
+    tensor_shape = (seq_length // cp_size,
+                    micro_batch_size, config.hidden_size)
+    if config.sequence_parallel:
+        tensor_shape = (tensor_shape[0] // tp_group.size(),
+                        tensor_shape[1], tensor_shape[2])
+
+    pp_size = p2p_communicator.total_stages
+    rank = p2p_communicator.current_stage
+    nodes = build_chimera_schedule(pp_size, num_microbatches)[rank]
+
+    import sys as _sys
+    _dbg = os.environ.get('CHIMERA_DEBUG') == '1'
+
+    def _log(msg):
+        if _dbg:
+            print(f"[CHIMERA rank{rank}] {msg}", file=_sys.stderr, flush=True)
+
+    _log(f"start: pp={pp_size} M={num_microbatches} nodes={len(nodes)}")
+
+    # ---- microbatch router: one per rank, shared by both chunks ----
+    # Both chunks index the SAME stream by global mb id (see header). Using
+    # data_iterator[0] as the base and never touching [1] keeps ranks 0 and d-1
+    # reading identical items for identical mb ids.
+    router = _ChimeraBatchRouter(data_iterator[0], num_microbatches)
+    chunk_iters = [router, router]
+
+    # ---- buffers ----
+    input_tensors = [[], []]
+    output_tensors = [[], []]
+    recv_fwd_q = [[], []]
+    recv_bwd_q = [[], []]
+    send_fwd_q = [[], []]
+    send_bwd_q = [[], []]
+    forward_data_store = []
+    total_num_tokens = torch.zeros([], dtype=torch.int, device="cuda")
+
+    is_first = p2p_communicator.is_pp_first_stage        # rank == 0
+    is_last = p2p_communicator.is_pp_last_stage          # rank == d-1
+
+    def vp_first(chunk):
+        """Holds its replica's stage 0 -> owns the embedding, receives no input."""
+        return (chunk == 0 and is_first) or (chunk == 1 and is_last)
+
+    def vp_last(chunk):
+        """Holds its replica's stage d-1 -> owns the loss head, sends no output."""
+        return (chunk == 0 and is_last) or (chunk == 1 and is_first)
+
+    # ---- direction-split PGs: (chunk, fwd) table is identical to ZB-V ----
+    pgs = _zbv_dir_groups(p2p_communicator, config)
+    prev_rank = p2p_communicator.prev_rank
+    next_rank = p2p_communicator.next_rank
+    dev = torch.cuda.current_device()
+    sends = []
+
+    def _to_next(node):
+        return str(node.comm_direction).endswith('NEXT')
+
+    def _prune_sends():
+        sends[:] = [(h, t) for h, t in sends if not h.is_completed()]
+
+    def do_recv(node, fwd):
+        chunk = node.chunk
+        src = next_rank if _to_next(node) else prev_rank
+        pg = pgs[(chunk, fwd)]
+        t = torch.empty(tensor_shape, requires_grad=True, device=dev,
+                        dtype=config.pipeline_dtype)
+        h = _dist.batch_isend_irecv([_dist.P2POp(_dist.irecv, t, src, pg)])[0]
+        h.wait()
+        (recv_fwd_q if fwd else recv_bwd_q)[chunk].append([t])
+
+    def do_send(node, fwd):
+        chunk = node.chunk
+        q = (send_fwd_q if fwd else send_bwd_q)[chunk]
+        t = q.pop(0)
+        x = t[0] if isinstance(t, list) else t
+        dst = next_rank if _to_next(node) else prev_rank
+        pg = pgs[(chunk, fwd)]
+        s = x if x.dtype == config.pipeline_dtype else x.to(
+            config.pipeline_dtype)
+        h = _dist.batch_isend_irecv([_dist.P2POp(_dist.isend, s, dst, pg)])[0]
+        sends.append((h, s))
+        # `_base is None` guard: an autocast fp32 output re-viewed by .to() would
+        # trip deallocate_output_tensor's `assert out._base is None`.
+        if fwd and x._base is None:
+            deallocate_output_tensor(x, config.deallocate_pipeline_outputs)
+
+    f_count = [0, 0]
+    b_count = [0, 0]
+    # Eager gradient sync (paper Sec 3.2 / Fig 4b): the chunk holding the larger
+    # global stage id finishes its backward ~2 compute nodes before the end, so
+    # its replica reduction can overlap that tail. The other chunk completes on
+    # the very last node and cannot be hidden -- the paper makes the same
+    # observation for middle stages.
+    mb_per_chunk = num_microbatches // 2
+    _eager_c = eager_chunk() if (eager_sync_enabled() and not forward_only) else None
+
+    def do_forward(node):
+        chunk, mb = node.chunk, node.microbatch
+        if vp_first(chunk):
+            input_tensor = None
+        else:
+            input_tensor = recv_fwd_q[chunk].pop(0)
+
+        router.select(mb)          # <-- global-mb-id addressing; see header
+        output_tensor, num_tokens = forward_step(
+            forward_step_func,
+            chunk_iters[chunk],
+            model[chunk],
+            num_microbatches,
+            input_tensor,
+            forward_data_store,
+            config,
+            cp_group_size=cp_size,
+            collect_non_loss_data=collect_non_loss_data,
+            checkpoint_activations_microbatch=None,
+            is_first_microbatch=check_first_val_step(
+                first_val_step, forward_only, f_count[chunk] == 0
+            ),
+            current_microbatch=mb,
+            vp_stage=chunk,
+            is_last_stage=vp_last(chunk),
+        )
+        f_count[chunk] += 1
+        nonlocal total_num_tokens
+        total_num_tokens += num_tokens
+
+        if not vp_last(chunk):
+            send_fwd_q[chunk].append(output_tensor)
+
+        if not forward_only:
+            input_tensors[chunk].append(input_tensor)
+            output_tensors[chunk].append(output_tensor)
+
+    def do_backward(node):
+        chunk, mb = node.chunk, node.microbatch
+        # FIFO is exact: within a chunk both F and B run in ascending mb order.
+        input_tensor = input_tensors[chunk].pop(0)
+        output_tensor = output_tensors[chunk].pop(0)
+
+        if vp_last(chunk):
+            output_tensor_grad = None                     # loss stage seeds itself
+        else:
+            output_tensor_grad = recv_bwd_q[chunk].pop(0)
+
+        input_tensor_grad = backward_step(
+            input_tensor, output_tensor, output_tensor_grad, config)
+
+        if not vp_first(chunk):
+            send_bwd_q[chunk].append(input_tensor_grad)
+
+        b_count[chunk] += 1
+        if chunk == _eager_c and b_count[chunk] == mb_per_chunk:
+            start_eager_sync(model)
+
+    # ---- main loop: follow the scheduled node order verbatim ----
+    for i, node in enumerate(nodes):
+        t = node.type.value
+        if _dbg:
+            print(f"[NODE rank{rank}] {i}/{len(nodes)} {t} c{node.chunk} "
+                  f"mb{node.microbatch}", file=_sys.stderr, flush=True)
+        if t == 'F':
+            do_forward(node)
+        elif t == 'RECV_FORWARD':
+            do_recv(node, fwd=True)
+        elif t == 'SEND_FORWARD':
+            do_send(node, fwd=True)
+        elif t == 'B':
+            if not forward_only:
+                do_backward(node)
+        elif t == 'RECV_BACKWARD':
+            if not forward_only:
+                do_recv(node, fwd=False)
+        elif t == 'SEND_BACKWARD':
+            if not forward_only:
+                do_send(node, fwd=False)
+        elif t == 'W':
+            raise AssertionError("Chimera schedule must not contain W nodes")
+        _prune_sends()
+
+    for h, _t in sends:
+        h.wait()
+    sends.clear()
+    router.drain()
+
+    for c in (0, 1):
+        assert not recv_fwd_q[c] and not recv_bwd_q[c] \
+            and not send_fwd_q[c] and not send_bwd_q[c], (
+            f"unconsumed comm queue rank{rank} chunk{c}: "
+            f"rf={len(recv_fwd_q[c])} rb={len(recv_bwd_q[c])} "
+            f"sf={len(send_fwd_q[c])} sb={len(send_bwd_q[c])}")
+        if not forward_only:
+            assert not input_tensors[c] and not output_tensors[c], (
+                f"unconsumed activations rank{rank} chunk{c}: "
+                f"in={len(input_tensors[c])} out={len(output_tensors[c])}")
+
+    if not forward_only:
+        enable_grad_sync()
+        if config.grad_sync_func is not None:
+            if isinstance(config.grad_sync_func, list):
+                for chunk in range(2):
+                    config.grad_sync_func[chunk](model[chunk].parameters())
+            else:
+                for chunk in range(2):
+                    config.grad_sync_func(model[chunk].parameters())
+
+    if config.finalize_model_grads_func is not None and not forward_only:
+        finish_embedding_wgrad_compute(
+            config, embedding_module, p2p_communicator.is_pp_last_stage, tp_group
+        )
+        # NOTE: config.finalize_model_grads_func is wrapped in training.py to run
+        # chimera_replica.allreduce_stage_replica_grads() first. Without that
+        # wrapper each replica keeps only its own half of the batch gradient.
         config.finalize_model_grads_func(
             model,
             total_num_tokens if config.calculate_per_token_loss else None,

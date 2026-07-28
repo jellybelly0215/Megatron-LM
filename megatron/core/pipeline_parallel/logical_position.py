@@ -75,13 +75,31 @@ def _zbv_last(vp_stage, ignore_virtual):
     return r == 0 and vp_stage == last_vp
 
 
-# schedule name -> (first_fn, last_fn)
+def _chimera_first(vp_stage, ignore_virtual):
+    from megatron.core import parallel_state as ps
+    r = ps.get_pipeline_model_parallel_rank()
+    last_r = ps.get_pipeline_model_parallel_world_size() - 1
+    if ignore_virtual or vp_stage is None:
+        return r == 0 or r == last_r
+    return (r == 0 and vp_stage == 0) or (r == last_r and vp_stage == 1)
+
+
+def _chimera_last(vp_stage, ignore_virtual):
+    from megatron.core import parallel_state as ps
+    r = ps.get_pipeline_model_parallel_rank()
+    last_r = ps.get_pipeline_model_parallel_world_size() - 1
+    if ignore_virtual or vp_stage is None:
+        return r == 0 or r == last_r
+    return (r == last_r and vp_stage == 0) or (r == 0 and vp_stage == 1)
+
+
 _RULES = {
-    "zb_v": (_zbv_first, _zbv_last),
-    "v_min": (_zbv_first, _zbv_last),      # 동일 V-shape 규칙
-    "v_half": (_zbv_first, _zbv_last),     # 동일 V-shape 규칙
-    # dualpipe / bitpipe / hanayo register here later (same abstraction)
+    "zb_v":   (_zbv_first, _zbv_last),
+    "v_min":  (_zbv_first, _zbv_last),
+    "v_half": (_zbv_first, _zbv_last),
+    "chimera": (_chimera_first, _chimera_last),   # mirror layout, 2 replicas
 }
+
 
 _STANDARD = (_standard_first, _standard_last)
 

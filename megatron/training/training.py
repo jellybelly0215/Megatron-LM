@@ -1366,16 +1366,27 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             model = []
             vp_size = args.virtual_pipeline_model_parallel_size
             import os as _os
-            _zbv = _os.environ.get('PIPELINE_SCHEDULE') in (
-                'zb_v', 'v_min', 'v_half')
+            _sched = _os.environ.get('PIPELINE_SCHEDULE')
+            _zbv = _sched in ('zb_v', 'v_min', 'v_half')
+            _chimera = _sched == 'chimera'
             for i in range(vp_size):
                 # Set pre_process and post_process only after virtual rank is set.
                 pre_process = is_pp_first_stage(pg_collection.pp) and is_vp_first_stage(
                     vp_stage=i, vp_size=vp_size
                 )
-                if _zbv:
-                    # ZB-V V자: 입력=stage0/chunk0, 출력(loss)=stage0/chunk1.
-                    # 둘 다 물리 stage0. post_process는 stage0 & chunk1(마지막 vp).
+                if _chimera:
+                    # Two model REPLICAS, each a complete d-stage pipeline:
+                    #   chunk0 = replica0 stage r      -> pre iff r==0   , post iff r==d-1
+                    #   chunk1 = replica1 stage d-1-r  -> pre iff r==d-1 , post iff r==0
+                    # So rank0 and rank d-1 EACH hold one embedding and one loss head.
+                    # This is why is_pipeline_first/last_stage must also be patched (#4/#5):
+                    # unlike ZB-V, the two roles do not both land on rank 0.
+                    assert vp_size == 2, "Chimera (f=1) requires vp_size == 2"
+                    _first = is_pp_first_stage(pg_collection.pp)
+                    _last = is_pp_last_stage(pg_collection.pp)
+                    pre_process = _first if i == 0 else _last
+                    post_process = _last if i == 0 else _first
+                elif _zbv:
                     post_process = is_pp_first_stage(pg_collection.pp) and is_vp_last_stage(
                         vp_stage=i, vp_size=vp_size
                     )
@@ -1642,6 +1653,32 @@ def get_megatron_optimizer_config(args: Any) -> OptimizerConfig:
     return config, config_overrides
 
 
+def _chimera_mark_chunk1_as_replica(model_chunk):
+    """Bump replica_id on every sharded entry produced by this model chunk."""
+    def _bump(obj):
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _bump(v)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                _bump(v)
+        elif hasattr(obj, 'replica_id'):
+            rid = obj.replica_id
+            if isinstance(rid, tuple) and rid:
+                obj.replica_id = (*rid[:-1], rid[-1] + 1)
+            else:
+                obj.replica_id = int(rid) + 1
+
+    _orig = model_chunk.sharded_state_dict
+
+    def _wrapped(*args, **kwargs):
+        sd = _orig(*args, **kwargs)
+        _bump(sd)
+        return sd
+
+    model_chunk.sharded_state_dict = _wrapped
+
+
 def setup_model_and_optimizer(
     model_provider_func,
     model_type,
@@ -1661,7 +1698,28 @@ def setup_model_and_optimizer(
     model = get_model(model_provider_func, model_type,
                       wrap_with_ddp=wrap_with_ddp)
     unwrapped_model = unwrap_model(model)
+    # Chimera: the two chunks are two model REPLICAS, and _set_random_seed uses
+    # seed + 100*pp_rank, so the two copies of a stage start from DIFFERENT
+    # weights. Without this they are two different models and training silently
+    # produces garbage (the loss still goes down). Idempotent under --load.
+    import os as _os
+    if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
+        from megatron.core.pipeline_parallel.chimera_replica import (
+            sync_replica_weights, assert_replicas_identical)
+        sync_replica_weights(unwrapped_model)
+        _chimera_mark_chunk1_as_replica(model[1])
+        assert_replicas_identical(unwrapped_model, tag='after init sync')
 
+        # Count each pipeline stage ONCE in the global grad norm. After the
+        # stage-replica all-reduce both copies of a stage carry identical
+        # gradients, so summing over both chunks squares-and-adds every stage
+        # twice: ||g|| comes out sqrt(2) too large (measured: 17.851 vs 12.623
+        # for 1f1b, ratio 1.41414 vs sqrt(2)=1.41421). That silently tightens
+        # --clip-grad for chimera only. Marking chunk1 'shared' reuses megatron's
+        # tied-embedding mechanism: excluded from grads_for_norm, still clipped.
+        # chunk0 over ranks 0..d-1 covers stages 0..d-1 exactly once.
+        for p in unwrapped_model[1].parameters():
+            p.shared = True
     one_logger and one_logger.log_metrics(
         {"app_build_optimzer_start_time": one_logger_utils.get_timestamp_in_ms()})
     if skip_optimizer:
@@ -2876,6 +2934,12 @@ def train(
         if len(model) == 1:
             config.param_sync_func = config.param_sync_func[0]
     config.finalize_model_grads_func = finalize_model_grads
+    import os as _os
+    if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
+        from megatron.core.pipeline_parallel.chimera_replica import (
+            wrap_finalize_model_grads)
+        config.finalize_model_grads_func = wrap_finalize_model_grads(
+            finalize_model_grads)
 
     if args.log_energy:
         energy_monitor.setup()

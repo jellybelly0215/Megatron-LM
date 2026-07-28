@@ -2,6 +2,7 @@
 # graph.py + zbv.py + passes.py + communication.py 를 의존성(torch/megatron/pulp) 없이 병합.
 # 로직은 fork 원본 그대로. post_validation/offload 경로는 사용 안 함.
 
+import os as _os
 import dataclasses
 import functools
 import math
@@ -9,7 +10,6 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import List, Optional, Set, Tuple
-
 
 
 # ===== graph.py =====
@@ -221,7 +221,8 @@ class GraphConfig:
         assert all([isinstance(cost_b, float) for cost_b in self.cost_b])
         assert all([isinstance(cost_w, float) for cost_w in self.cost_w])
         assert isinstance(self.cost_comm, float)
-        assert all([f + b + w == 0 for (f, b, w) in zip(self.mem_f, self.mem_b, self.mem_w)])
+        assert all([f + b + w == 0 for (f, b, w)
+                   in zip(self.mem_f, self.mem_b, self.mem_w)])
         assert self.n_stages is not None
         assert self.n_micro is not None
 
@@ -236,7 +237,6 @@ class GraphConfig:
 
 
 # ===== zbv.py (PipelineGraph) =====
-
 
 
 class PipelineGraph(object):
@@ -259,7 +259,7 @@ class PipelineGraph(object):
         self.max_mem = max_mem or f_mem * self.n_stage * 2
 
     def get_id(self, cat, chunk, stage, micro):
-        return cat * 2 * self.n_stage * self.n_micro +                 chunk * self.n_stage * self.n_micro +                 stage * self.n_micro +                 micro
+        return cat * 2 * self.n_stage * self.n_micro + chunk * self.n_stage * self.n_micro + stage * self.n_micro + micro
 
     def try_v_schedule(self, fill_f=True, fill_b=True, approved_bubble=None):
         count = []
@@ -283,7 +283,8 @@ class PipelineGraph(object):
             for bb in stage_bubble:
                 max_stage_bubble = max(max_stage_bubble, bb)
             if stage >= 0:
-                max_stage_bubble = max(max_stage_bubble, max_approved_bubble - approved_bubble[stage])
+                max_stage_bubble = max(
+                    max_stage_bubble, max_approved_bubble - approved_bubble[stage])
             return max_stage_bubble
 
         def put_w(stage):
@@ -302,21 +303,24 @@ class PipelineGraph(object):
                     return
                 assert False
             assert mem[stage] + self.fbw_mem[cat] <= self.max_mem
-            stage_str[stage] += "FfBbWw"[cat * 2 + chunk] + str(_cnt + 1) + " " * (3 - len(str(_cnt + 1)))
+            stage_str[stage] += "FfBbWw"[cat * 2 + chunk] + \
+                str(_cnt + 1) + " " * (3 - len(str(_cnt + 1)))
             if cat > 0 or chunk > 0:
                 last_id = cat * 2 + chunk - 1
                 if cat < 2:
                     # if end_time[self.get_id(last_id // 2, last_id % 2, stage, _cnt)] < 0:
                     #     print(cat, chunk, stage, _cnt)
                     #     self.print_details(end_time)
-                    assert end_time[self.get_id(last_id // 2, last_id % 2, stage, _cnt)] >= 0
+                    assert end_time[self.get_id(
+                        last_id // 2, last_id % 2, stage, _cnt)] >= 0
                 else:
                     assert end_time[self.get_id(1, chunk, stage, _cnt)] >= 0
             if chunk == 1 and cat < 2:
                 if stage < self.n_stage - 1:
                     _fa_id = self.get_id(cat, chunk, stage + 1, _cnt)
                     assert end_time[_fa_id] >= 0
-                    _tmp = max(_tmp, end_time[_fa_id] + self.c_cost + self.fbw_cost[cat])
+                    _tmp = max(_tmp, end_time[_fa_id] +
+                               self.c_cost + self.fbw_cost[cat])
             if chunk == 0 and cat < 2:
                 if stage > 0:
                     _fa_id = self.get_id(cat, chunk, stage - 1, _cnt)
@@ -324,7 +328,8 @@ class PipelineGraph(object):
                     #     print(cat, chunk, stage, _cnt)
                     #     self.print_details(end_time)
                     assert end_time[_fa_id] >= 0, f"{cat}, {chunk}, {stage}, {_cnt}"
-                    _tmp = max(_tmp, end_time[_fa_id] + self.c_cost + self.fbw_cost[cat])
+                    _tmp = max(_tmp, end_time[_fa_id] +
+                               self.c_cost + self.fbw_cost[cat])
             _id = self.get_id(cat, chunk, stage, _cnt)
             if count[stage][0] > 0:
                 stage_bubble[stage] += _tmp - _no_bubble
@@ -493,7 +498,8 @@ class PipelineGraph(object):
                         if end_time[_id] < 0:
                             continue
                         end = int(end_time[_id] / print_scaling)
-                        start = int((end_time[_id] - self.fbw_cost[_cat]) / print_scaling)
+                        start = int(
+                            (end_time[_id] - self.fbw_cost[_cat]) / print_scaling)
                         for j in range(start, end):
                             if j == start or j == end - 1:
                                 stage_str[j] = "FfBbWw"[_cat * 2 + _chunk]
@@ -526,13 +532,14 @@ class PipelineGraph(object):
                     end_time = _end_time
 
         bubble_rate = max_bubble / (expected_time + max_bubble)
-        _ = ("%2d %3d, [%5d %5d %5d %5d], %6d -> %6.4f" %                (self.n_stage, self.n_micro, *self.fbw_cost, self.c_cost, self.max_mem // self.f_mem, bubble_rate))
+        _ = ("%2d %3d, [%5d %5d %5d %5d], %6d -> %6.4f" % (self.n_stage, self.n_micro,
+             *self.fbw_cost, self.c_cost, self.max_mem // self.f_mem, bubble_rate))
 
         local_order = [[] for _ in range(self.n_stage)]
         for stage in range(self.n_stage):
             for _cat_, _chunk_, _micro_ in schedule[stage]:
                 chunk_index = _chunk_
-                chunk = _chunk_ if _cat_ == 0                      else config.max_chunks - 1 - _chunk_
+                chunk = _chunk_ if _cat_ == 0 else config.max_chunks - 1 - _chunk_
                 if _cat_ in (0, 1):
                     assert config.max_chunks == 2
                 else:
@@ -555,7 +562,6 @@ class PipelineGraph(object):
 # ===== passes.py =====
 
 
-
 def run_schedule_passes(
     config: GraphConfig,
     local_order: List[List[ScheduledNode]],
@@ -570,7 +576,8 @@ def run_schedule_passes(
         local_order = add_offload(config, local_order, offload_time)
     # TODO: Remove run_communication_passes once we confirm the new impl works.
     # local_order = run_communication_passes(config, local_order, post_validation)
-    local_order = add_communication_nodes_without_sorting(config, local_order, post_validation)
+    local_order = add_communication_nodes_without_sorting(
+        config, local_order, post_validation)
     # print_schedule(local_order)  # silenced
     if validate:
         validate_communication(local_order)
@@ -633,7 +640,8 @@ def add_send_recv_peer_stage(
         if prev_key is None:
             continue
         if prev_key not in node_map:
-            raise ValueError(f"Cannot find prev node {n.get_key()} depends on {prev_key}")
+            raise ValueError(
+                f"Cannot find prev node {n.get_key()} depends on {prev_key}")
         prev_node = node_map[prev_key]
         if prev_node.stage == n.stage:
             continue
@@ -694,7 +702,8 @@ def add_time(config: GraphConfig, local_order: List[List[ScheduledNode]]) -> Lis
             found = True
             ct += 1
         if not found:
-            print(f"ERROR: can't find next runnable node. stage_curr_index: {stage_curr_index} completed {completion_time}")
+            print(
+                f"ERROR: can't find next runnable node. stage_curr_index: {stage_curr_index} completed {completion_time}")
             for (node, prev) in pending:
                 print(f"ERROR: Pending {node} {prev}")
             raise RuntimeError(f"Cannot find next runnable node.")
@@ -706,7 +715,6 @@ def add_time(config: GraphConfig, local_order: List[List[ScheduledNode]]) -> Lis
 
 
 # ===== communication.py =====
-
 
 
 class CommSet:
@@ -733,7 +741,8 @@ def run_communication_passes(
 
 
 def get_post_validation_time(config: GraphConfig, stage, local_order: List[List[ScheduledNode]]):
-    deadline_idx = next(i for i, n in enumerate(local_order[stage]) if n.type != F or n.chunk != 0)
+    deadline_idx = next(i for i, n in enumerate(
+        local_order[stage]) if n.type != F or n.chunk != 0)
     pv_id = min(2 * (config.n_stages - 1 - stage), config.n_micro - 1)
     pv_id = min(pv_id, deadline_idx - 1)
     end_node = next((n for n in local_order[stage]
@@ -816,21 +825,21 @@ def add_post_validation_nodes_before_deadline(
         last_post_validation_time = post_validation_time
         ddl_idx, ddl_node = next((
             (i, n) for i, n in enumerate(local_order[stage])
-                if n.type.is_computation() and (n.type != F or n.chunk != 0)))
+            if n.type.is_computation() and (n.type != F or n.chunk != 0)))
         insert_idx, origin_node = next((
             (i, n) for i, n in enumerate(local_order[stage][:ddl_idx])
-                # POST_VALIDATION needs to run after any existing SEND with the same start_time,
-                # or it will produce the following schedules:
-                # stage0:  PL S
-                # stage1:  SPL
-                # All 3 nodes have the same start_time.
-                # But S could possibly pop first when inserting RECVs, which pop the PL,
-                # leaving the RPL inserted after PL, which is invalid.
-                #
-                # There could be a gap because of communication
-                # so completion_time of previous node can be less than last_post_validation_time
-                # so need to use start_time of next node.
-                if n.start_time > last_post_validation_time),
+            # POST_VALIDATION needs to run after any existing SEND with the same start_time,
+            # or it will produce the following schedules:
+            # stage0:  PL S
+            # stage1:  SPL
+            # All 3 nodes have the same start_time.
+            # But S could possibly pop first when inserting RECVs, which pop the PL,
+            # leaving the RPL inserted after PL, which is invalid.
+            #
+            # There could be a gap because of communication
+            # so completion_time of previous node can be less than last_post_validation_time
+            # so need to use start_time of next node.
+            if n.start_time > last_post_validation_time),
             (ddl_idx, ddl_node)
         )
         if insert_idx > 0:
@@ -889,7 +898,8 @@ def add_post_validation_nodes_before_deadline(
 
         deadline_node = send_node or post_vali_node
         if next_stage_send:
-            comm_pairs.append(CommPair(next_stage_send, recv_node, deadline_node))
+            comm_pairs.append(
+                CommPair(next_stage_send, recv_node, deadline_node))
         next_stage_send = send_node
         # POST_VALIDATION goes after SEND.
         # Return the RECVs.
@@ -908,7 +918,8 @@ def add_communication_nodes_without_sorting(
 ) -> List[List[ScheduledNode]]:
     local_order, comm_pairs = insert_send_nodes(config, local_order)
     if post_validation:
-        local_order, post_validation_comm_pairs = add_post_validation_nodes_before_deadline(config, local_order)
+        local_order, post_validation_comm_pairs = add_post_validation_nodes_before_deadline(
+            config, local_order)
         comm_pairs.extend(post_validation_comm_pairs)
     local_order = insert_recv_nodes(config, local_order, comm_pairs)
     if post_validation:
@@ -959,25 +970,31 @@ def insert_send_nodes(
                     recv_direction = CommDirection.PREV
                 else:
                     # recv from next
-                    assert node.recv_peer_stage == node.stage + 1 or                             (node.recv_peer_stage == 0 and node.stage == config.n_stages - 1),                          f"Invalid send-recv stages {node.recv_peer_stage} {node.stage}"
+                    assert node.recv_peer_stage == node.stage + \
+                        1 or (node.recv_peer_stage == 0 and node.stage == config.n_stages -
+                              1),                          f"Invalid send-recv stages {node.recv_peer_stage} {node.stage}"
                     send_direction = CommDirection.PREV
                     recv_direction = CommDirection.NEXT
                 peer = node_map[node.get_prev_key(config.num_layer_groups())]
                 assert peer.stage == node.recv_peer_stage
-                send_node = create_communicate_node("SEND_", peer, stage, peer.completion_time, send_direction, comm_pair_id)
-                recv_node = create_communicate_node("RECV_", node, peer.stage, peer.completion_time, recv_direction, comm_pair_id)
-                comm_pairs.append(CommPair(send_node, recv_node, recv_deadline=node))
+                send_node = create_communicate_node(
+                    "SEND_", peer, stage, peer.completion_time, send_direction, comm_pair_id)
+                recv_node = create_communicate_node(
+                    "RECV_", node, peer.stage, peer.completion_time, recv_direction, comm_pair_id)
+                comm_pairs.append(
+                    CommPair(send_node, recv_node, recv_deadline=node))
                 comm_pair_id += 1
 
                 send_stage_nodes = new_local_order[send_node.stage]
-                send_compute_pos = next((i for i, n in enumerate(send_stage_nodes) if n.get_key() == peer.get_key()))
+                send_compute_pos = next((i for i, n in enumerate(
+                    send_stage_nodes) if n.get_key() == peer.get_key()))
                 insert_pos = send_compute_pos + 1
                 # Some offload nodes may locate after the compute node,
                 # but it's start_time is the same of the compute node,
                 # which is less than the start_time of the SEND here.
                 insert_pos = next((
                     i + insert_pos for i, n in enumerate(send_stage_nodes[insert_pos:])
-                        if n.start_time >= send_node.start_time
+                    if n.start_time >= send_node.start_time
                 ), len(send_stage_nodes))
                 send_stage_nodes.insert(insert_pos, send_node)
 
@@ -985,10 +1002,10 @@ def insert_send_nodes(
 
 
 def insert_recv_nodes(
-        config: GraphConfig,
-        local_order: List[List[ScheduledNode]],
-        comm_pairs: List[CommPair],
-    ) -> List[List[ScheduledNode]]:
+    config: GraphConfig,
+    local_order: List[List[ScheduledNode]],
+    comm_pairs: List[CommPair],
+) -> List[List[ScheduledNode]]:
 
     send_index_map = {
         p.send_node.get_key(): local_order[p.send_node.stage].index(p.send_node) for p in comm_pairs
@@ -1019,7 +1036,8 @@ def insert_recv_nodes(
 
         send_stage_nodes = new_local_order[send_node.stage]
         start = start_indices[send_node.stage]
-        send_pos = next((i + start for i, n in enumerate(send_stage_nodes[start:]) if n.get_key() == send_node.get_key()))
+        send_pos = next((i + start for i, n in enumerate(
+            send_stage_nodes[start:]) if n.get_key() == send_node.get_key()))
         assert send_pos >= start
         start_indices[send_node.stage] = send_pos + 1
 
@@ -1027,7 +1045,7 @@ def insert_recv_nodes(
         while True:
             idx, offload_barrier = next((
                 (i + start, n) for i, n in enumerate(send_stage_nodes[start:send_pos])
-                    if n.type.has_offload_barrier()
+                if n.type.has_offload_barrier()
             ), (None, None))
             if not offload_barrier:
                 break
@@ -1054,14 +1072,16 @@ def insert_recv_nodes(
         recv_pos = next(
             (i + start for i, n in enumerate(recv_stage_nodes[start:])
                 if (recv_node.start_time <= n.completion_time
-                    or n.get_key() == recv_deadline.get_key()  # Recv should go before its consumer node.
+                    # Recv should go before its consumer node.
+                    or n.get_key() == recv_deadline.get_key()
                     or n.type.is_send() or n.type.has_offload_barrier())  # Avoid cross dependency.
              ))
         recv_stage_nodes.insert(recv_pos, recv_node)
         start_indices[recv_node.stage] = recv_pos + 1
 
         stage_nodes_str = ' '.join(map(viz_node, recv_stage_nodes))
-        assert any(n for n in recv_stage_nodes[recv_pos+1:] if n.get_key() == recv_deadline.get_key()),              f"Cannot find recv consumer node after recv: stage {recv_node.stage} recv {viz_node(recv_node)} consumer {viz_node(recv_deadline)} nodes: {stage_nodes_str}"
+        assert any(n for n in recv_stage_nodes[recv_pos+1:] if n.get_key() == recv_deadline.get_key(
+        )),              f"Cannot find recv consumer node after recv: stage {recv_node.stage} recv {viz_node(recv_node)} consumer {viz_node(recv_deadline)} nodes: {stage_nodes_str}"
 
     assert len(new_local_order) == config.n_stages
     return new_local_order
@@ -1110,19 +1130,24 @@ def add_communication_nodes(
                     recv_direction = CommDirection.PREV
                 else:
                     # recv from next
-                    assert node.recv_peer_stage == node.stage + 1 or                             (node.recv_peer_stage == 0 and node.stage == config.n_stages - 1),                          f"Invalid send-recv stages {node.recv_peer_stage} {node.stage}"
+                    assert node.recv_peer_stage == node.stage + \
+                        1 or (node.recv_peer_stage == 0 and node.stage == config.n_stages -
+                              1),                          f"Invalid send-recv stages {node.recv_peer_stage} {node.stage}"
                     send_direction = CommDirection.PREV
                     recv_direction = CommDirection.NEXT
                 peer = node_map[node.get_prev_key(config.num_layer_groups())]
                 assert peer.stage == node.recv_peer_stage
-                communicate("SEND_", peer, stage, peer.completion_time, send_direction, comm_pair_id)
-                communicate("RECV_", node, peer.stage, peer.completion_time, recv_direction, comm_pair_id)
+                communicate("SEND_", peer, stage,
+                            peer.completion_time, send_direction, comm_pair_id)
+                communicate("RECV_", node, peer.stage,
+                            peer.completion_time, recv_direction, comm_pair_id)
                 comm_pair_id += 1
 
         for stage_comm_nodes in comm_nodes:
             for comm_node in stage_comm_nodes:
                 local_order[comm_node.stage].append(comm_node)
-                comm_set.comm_id[local_order[comm_node.stage][-1]] = comm_set.comm_id_counter
+                comm_set.comm_id[local_order[comm_node.stage]
+                                 [-1]] = comm_set.comm_id_counter
             if len(stage_comm_nodes) > 0:
                 comm_set.comm_id_counter += 1
     assert len(local_order) == config.n_stages
@@ -1134,7 +1159,8 @@ def reorder_communication(
     comm_set: CommSet,
     local_order: List[List[ScheduledNode]],
 ) -> List[List[ScheduledNode]]:
-    assert len(local_order) == config.n_stages, f"unexpected num stages {len(local_order)}"
+    assert len(
+        local_order) == config.n_stages, f"unexpected num stages {len(local_order)}"
     for stage in range(config.n_stages):
         non_comm_nodes = [n for n in local_order[stage]
                           if not n.type.is_communication() and not n.type.is_post_validation_related()]
@@ -1155,8 +1181,9 @@ def reorder_communication(
         # If a recv with intersects with previous computation, reorder them so that recv
         # is executed before computation and hence can be overlapped.
         for i in range(len(local_order[stage])):
-            if i > 0 and local_order[stage][i - 1].type.is_computation() and                      local_order[stage][i].type.is_recv() and                      not local_order[stage][i].type.is_post_validation_related() and                      local_order[stage][i].start_time <= local_order[stage][i - 1].completion_time:
-                (local_order[stage][i], local_order[stage][i - 1]) = (local_order[stage][i - 1], local_order[stage][i])
+            if i > 0 and local_order[stage][i - 1].type.is_computation() and local_order[stage][i].type.is_recv() and not local_order[stage][i].type.is_post_validation_related() and local_order[stage][i].start_time <= local_order[stage][i - 1].completion_time:
+                (local_order[stage][i], local_order[stage][i - 1]
+                 ) = (local_order[stage][i - 1], local_order[stage][i])
         # print([(x.type, x.start_time, x.completion_time) for x in local_order[stage]])
 
         # The reordering must not reorder the origin non-comm nodes.
@@ -1180,7 +1207,8 @@ def tag_rollback_communication(
                     break
                 if node.type == FuncType.SEND_FORWARD:
                     rollback_comm.add(node.microbatch)
-                assert node.type not in (FuncType.RECV_BACKWARD, FuncType.SEND_BACKWARD),                      f"found {node.type} before POST_VALIDATION"
+                assert node.type not in (
+                    FuncType.RECV_BACKWARD, FuncType.SEND_BACKWARD),                      f"found {node.type} before POST_VALIDATION"
                 if node.type in (FuncType.RECV_FORWARD, FuncType.SEND_FORWARD):
                     assert node.chunk == 0, f"found node with chunk > 0 before POST_VALIDATION: {node}"
         for node in local_order[rank]:
@@ -1191,7 +1219,8 @@ def tag_rollback_communication(
                 rollback_comm.remove(node.microbatch)
             else:
                 rollback = False
-            local_order_with_rollback[rank].append(dataclasses.replace(node, rollback=rollback))
+            local_order_with_rollback[rank].append(
+                dataclasses.replace(node, rollback=rollback))
         assert len(rollback_comm) == 0
         # for node in local_order_with_rollback[rank]:
         #     print(f"{node.type}-{node.minibatch}-{int(node.rollback)}", end=', ')
@@ -1258,7 +1287,8 @@ def validate_communication(local_order: List[List[ScheduledNode]], debug=False):
                     if not fused:
                         stage_curr_index[n.stage] += 1
         if not found:
-            raise RuntimeError(f"Cannot find next runnable node. Pending: {pending_comm}")
+            raise RuntimeError(
+                f"Cannot find next runnable node. Pending: {pending_comm}")
 
 
 def print_remaining_nodes(fused_comm):
@@ -1295,7 +1325,13 @@ def build_zbv_schedule(p, m, mem_setup='min'):
 
     if mem_setup in ('v_min', 'v_half'):
         return build_vshape_schedule(p, m, mem_setup)
-    
+    if _os.environ.get('PP_SCHED_CACHE', '1') == '0':
+        return _build_zbv_cached.__wrapped__(p, m, mem_setup)
+    return _build_zbv_cached(p, m, mem_setup)
+
+
+@functools.lru_cache(maxsize=None)
+def _build_zbv_cached(p, m, mem_setup):
     if mem_setup == 'min':
         max_mem = p * 2      # V자 2 chunk 최소
     elif mem_setup == 'half':
@@ -1364,6 +1400,7 @@ def build_zbv_schedule(p, m, mem_setup='min'):
 # NOTE: in the merged zbv_schedule.py these symbols already exist at module scope,
 # so if you paste this INTO zbv_schedule.py, delete the import line above.
 
+
 _T = 6  # repeating interval for V-shape (2F+2B+2W)
 
 
@@ -1426,15 +1463,18 @@ def build_vshape_order(p, m, variant):
             f"V-{variant}: F/B slot collision on rank {r} (slots={sorted(fb_slot)}). "
             f"offset table needs a per-d adjustment for this device count."
         )
-        empty = sorted(set(range(_T)) - fb_slot)          # the 2 slots W must fill
+        # the 2 slots W must fill
+        empty = sorted(set(range(_T)) - fb_slot)
 
         cells = []  # (abs_time, FuncType, chunk, microbatch)
         for n in range(m):
             off = n * _T
             tf0, tf1 = tF0[i] + off, tF1[i] + off
             tb1, tb0 = tB1[i] + off, tB0[i] + off
-            tw1 = _fill_w(empty, tb1)                      # W chunk1 after B chunk1
-            tw0 = _fill_w(empty, tb0)                      # W chunk0 after B chunk0
+            # W chunk1 after B chunk1
+            tw1 = _fill_w(empty, tb1)
+            # W chunk0 after B chunk0
+            tw0 = _fill_w(empty, tb0)
             if tw0 == tw1:                                 # keep both W distinct
                 tw0 = _fill_w(empty, tw0)
             cells += [(tf0, F, 0, n), (tf1, F, 1, n),
@@ -1456,24 +1496,37 @@ def build_vshape_order(p, m, variant):
     return local_order
 
 
-# ---------------------------------------------------------------------------
-# Drop-in dispatcher. Replace the existing build_zbv_schedule with this, OR
-# call build_vshape_order from your existing build_zbv_schedule for the two new
-# variants. 'v_zb' keeps the validated greedy path (== your current zbv).
-# ---------------------------------------------------------------------------
-def build_vshape_schedule(p, m, variant):
-    """variant in {'v_min','v_half'} -> offset generator + shared comm passes.
+@functools.lru_cache(maxsize=None)
+def _build_vshape_cached(p, m, variant, placement):
+    """순수 함수: (p, m, variant, placement) -> local_order.
 
-    (For 'v_zb' keep calling your existing PipelineGraph.create_schedule path.)
+    CACHING IS SAFE because the executor only READS the returned nodes
+    (node.type / .chunk / .microbatch / .comm_direction). ScheduledNode is a
+    mutable dataclass, so if any future executor mutates a node in place it will
+    corrupt every later iteration -- keep the executor read-only.
     """
-    # local import to reuse the SAME passes as V-ZB (fairness / identical comm)
-
     cfg = GraphConfig(
         mem_f=[1.0] * p, mem_b=[0.0] * p, mem_w=[-1.0] * p,
-        max_mem=[float(2 * p)] * p,           # not used for correctness here
+        max_mem=[float(2 * p)] * p,
         cost_f=[1.0] * p, cost_b=[1.0] * p, cost_w=[1.0] * p, cost_comm=0.0,
         n_stages=p, n_micro=m, max_chunks=2,
     )
     local_order = build_vshape_order(p, m, variant)
-    return run_schedule_passes(cfg, local_order, post_validation=False,
-                               offload_time=None, validate=True)
+    sched = run_schedule_passes(cfg, local_order, post_validation=False,
+                                offload_time=None, validate=True)
+    if placement == 'lazy':
+        from megatron.core.pipeline_parallel.comm_placement import defer_recv_nodes
+        sched = defer_recv_nodes(sched, validate=True)
+    return sched
+
+
+def build_vshape_schedule(p, m, variant):
+    """variant in {'v_min','v_half'} -> offset generator + shared comm passes."""
+    # env는 캐시 키에 포함되지 않으므로 반드시 함수 밖에서 해석해 인자로 넘긴다.
+    placement = _os.environ.get('PP_RECV_PLACEMENT', 'asap')
+    assert placement in ('asap', 'lazy'), (
+        f"PP_RECV_PLACEMENT must be 'asap' or 'lazy', got {placement!r}"
+    )
+    if _os.environ.get('PP_SCHED_CACHE', '1') == '0':      # 캐싱 이전 동작 재현
+        return _build_vshape_cached.__wrapped__(p, m, variant, placement)
+    return _build_vshape_cached(p, m, variant, placement)

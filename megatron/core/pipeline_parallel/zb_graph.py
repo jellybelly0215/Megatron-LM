@@ -4,6 +4,7 @@
 #
 # manual_order는 런타임 텐서와 무관한 순수 스케줄 탐색이므로 torch 불필요.
 
+import functools
 from dataclasses import dataclass
 from typing import List, Optional, Set
 
@@ -45,9 +46,11 @@ class GraphConfig:
         assert all([isinstance(cost_b, float) for cost_b in self.cost_b])
         assert all([isinstance(cost_w, float) for cost_w in self.cost_w])
         assert isinstance(self.cost_comm, float)
-        assert all([f + b + w == 0 for (f, b, w) in zip(self.mem_f, self.mem_b, self.mem_w)])
+        assert all([f + b + w == 0 for (f, b, w)
+                   in zip(self.mem_f, self.mem_b, self.mem_w)])
         assert self.n_stages is not None
         assert self.n_micro is not None
+
 
 @dataclass
 class Graph:
@@ -198,7 +201,8 @@ class Graph:
                 last_t = 0
                 for j in range(self.nstages - 1, -1, -1):
                     if j == self.nstages - 1:
-                        last_t = t[self.get_id(0, j, i)] + self.get_cost(self.get_id(1, j, i))
+                        last_t = t[self.get_id(0, j, i)] + \
+                            self.get_cost(self.get_id(1, j, i))
                         continue
                     mem = m[j]
                     cost = e[j]
@@ -216,10 +220,11 @@ class Graph:
                             f_required[j] += 1
                         else:
                             break
-                    last_t = max(cost, last_t + comm) + self.get_cost(self.get_id(1, j, i))
+                    last_t = max(cost, last_t + comm) + \
+                        self.get_cost(self.get_id(1, j, i))
                 for j in range(self.nstages):
                     while j > 0 and f_required[j] > 0 and f_required[j] >= f_required[j - 1] and f[j] + f_required[
-                        j] < self.nmb:
+                            j] < self.nmb:
                         f_required[j] -= 1
                 for j in range(self.nstages):
                     for _ in range(f_required[j]):
@@ -341,11 +346,14 @@ class Graph:
                 b_cost = self.get_cost(b_id)
                 w_cost = self.get_cost(w_id)
                 assert t[b_id] >= t[f_id] + b_cost
-                assert t[w_id] >= t[b_id] + w_cost, f"{i}-{j}, {t[w_id]} >= {t[b_id]} + {w_cost}"
+                assert t[w_id] >= t[b_id] + \
+                    w_cost, f"{i}-{j}, {t[w_id]} >= {t[b_id]} + {w_cost}"
                 if i > 0:
-                    assert t[f_id] >= t[self.get_id(0, i - 1, j)] + comm + f_cost, f"{i}-{j}"
+                    assert t[f_id] >= t[self.get_id(
+                        0, i - 1, j)] + comm + f_cost, f"{i}-{j}"
                 if i < self.nstages - 1:
-                    assert t[b_id] >= t[self.get_id(1, i + 1, j)] + comm + b_cost
+                    assert t[b_id] >= t[self.get_id(
+                        1, i + 1, j)] + comm + b_cost
 
         # print(order)
         best_time = 0
@@ -364,6 +372,7 @@ class Graph:
 # ZB-H1/H2 스케줄 빌더 (우리 executor가 호출하는 진입점)
 # ============================================================================
 
+@functools.lru_cache(maxsize=None)
 def build_zb_schedule(policy, p, m):
     """ZB-H1/H2 compute 스케줄 생성.
 

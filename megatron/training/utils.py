@@ -449,7 +449,17 @@ def _is_loss_rank():
     because checkpointing.py relies on its global-rank meaning.
     """
     import os as _os
-    if _os.environ.get('PIPELINE_SCHEDULE') in ('zb_v', 'v_min', 'v_half'):
+    _sched = _os.environ.get('PIPELINE_SCHEDULE')
+    if _sched == 'chimera':
+        # Chimera has TWO loss stages: rank0/chunk1 (replica1) and
+        # rank d-1/chunk0 (replica0), each holding half the microbatches.
+        # Picking rank0 matches ZB-V by coincidence, not by the same reason:
+        # here rank0 owns only ONE of the two loss heads, so the printed value
+        # is half the loss until the executor all-reduces across {0, d-1}.
+        # See step 4. Gradients are unaffected (separate path).
+        from megatron.core import parallel_state
+        return parallel_state.get_pipeline_model_parallel_rank() == 0
+    if _sched in ('zb_v', 'v_min', 'v_half'):
         from megatron.core import parallel_state
         return parallel_state.get_pipeline_model_parallel_rank() == 0
     return is_last_rank()

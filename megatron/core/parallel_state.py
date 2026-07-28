@@ -1632,8 +1632,52 @@ def get_pipeline_model_parallel_rank():
     return torch.distributed.get_rank(group=get_pipeline_model_parallel_group())
 
 
+def _chimera_stage_check(ignore_virtual, vp_stage, want_first):
+    """Chimera first/last-stage predicate.
+
+    Chimera runs two model replicas. Replica0 (chunk0) is stage r on rank r;
+    replica1 (chunk1) is stage d-1-r on rank r. Hence:
+        first stage  = (rank 0, chunk0)      or (rank d-1, chunk1)
+        last  stage  = (rank d-1, chunk0)    or (rank 0,   chunk1)
+    Rank 0 and rank d-1 are therefore BOTH a first stage and a last stage --
+    each really does own one embedding and one loss head. Answering
+    `rank in (0, d-1)` for an ignore_virtual call is correct at rank
+    granularity, which is what such call sites are asking about.
+
+    Set CHIMERA_STRICT_STAGE=1 to turn every ignore_virtual call into an
+    assertion instead. That is the audit tool: it enumerates the call sites
+    that cannot distinguish the two chunks, for use when chasing a
+    wrong-rank bug. It is not safe to leave on -- initialization legitimately
+    asks the rank-granular question.
+    """
+    import os as _os
+    r = get_pipeline_model_parallel_rank()
+    last_r = get_pipeline_model_parallel_world_size() - 1
+    vp_size = get_virtual_pipeline_model_parallel_world_size()
+
+    if vp_size is None:                      # defensive: chimera without VP is invalid
+        return r == (0 if want_first else last_r)
+    assert vp_size == 2, "Chimera (f=1) requires vp_size == 2"
+
+    if ignore_virtual or vp_stage is None:
+        if _os.environ.get('CHIMERA_STRICT_STAGE') == '1':
+            raise AssertionError(
+                f"chimera: is_pipeline_{'first' if want_first else 'last'}_stage "
+                f"called without vp_stage (ignore_virtual={ignore_virtual}). "
+                f"Rank {r} hosts both roles; the caller must say which chunk."
+            )
+        return r == 0 or r == last_r
+
+    if want_first:
+        return (r == 0 and vp_stage == 0) or (r == last_r and vp_stage == 1)
+    return (r == last_r and vp_stage == 0) or (r == 0 and vp_stage == 1)
+
+
 def is_pipeline_first_stage(ignore_virtual=True, vp_stage=None):
     """Return True if in the first pipeline model-parallel stage, False otherwise."""
+    import os as _os
+    if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
+        return _chimera_stage_check(ignore_virtual, vp_stage, want_first=True)
     if not ignore_virtual and get_virtual_pipeline_model_parallel_world_size() is not None:
         assert vp_stage is not None, "vp_stage must be passed if virtual pipeline is enabled"
 
@@ -1645,7 +1689,11 @@ def is_pipeline_first_stage(ignore_virtual=True, vp_stage=None):
 def is_pipeline_last_stage(ignore_virtual=True, vp_stage=None):
     """Return True if in the last pipeline-model-parallel stage, False otherwise."""
     import os as _os
-    if _os.environ.get('PIPELINE_SCHEDULE') in ('zb_v', 'v_min', 'v_half'):
+    _sched = _os.environ.get('PIPELINE_SCHEDULE')
+    if _sched == 'chimera':
+        return _chimera_stage_check(ignore_virtual, vp_stage, want_first=False)
+    if _sched in ('zb_v', 'v_min', 'v_half'):
+        # if _os.environ.get('PIPELINE_SCHEDULE') in ('zb_v', 'v_min', 'v_half'):
         # ZB-V: loss(=진짜 last)는 물리 stage0 / chunk1(vp_stage==1).
         # V자라 출력이 stage0으로 돌아옴. vp_stage 판정을 물리 stage와 무관하게 적용.
         vp_size = get_virtual_pipeline_model_parallel_world_size()

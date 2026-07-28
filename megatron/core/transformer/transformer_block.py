@@ -167,13 +167,26 @@ def get_num_layers_to_build(
         # Stage 0: [0, 1]  [4, 5]
         # Stage 1: [2, 3]  [6, 7]
 
-        assert (
-            num_layers_per_pipeline_rank % vp_size == 0
-        ), f"num_layers_per_pipeline_rank {num_layers_per_pipeline_rank} \
-            should be divisible by vp_size {vp_size}"
-        num_layers_per_virtual_stage = num_layers_per_pipeline_rank // vp_size
+        import os as _os
+        if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
+            # CHIMERA IS NOT INTERLEAVING. Its two chunks are two MODEL REPLICAS
+            # (down pipeline / up pipeline), not two slices of one model, so each
+            # chunk is a FULL pipeline stage:
+            #     chunk holds num_layers // pp_size   (NOT // (pp_size*vp_size))
+            # A rank therefore materialises 2*num_layers/pp_size layers, which IS
+            # Chimera's 2*M_theta weight cost (paper Table 2) -- not a bug.
+            assert vp_size == 2, (
+                f"Chimera (f=1) requires exactly 2 model chunks, got vp_size={vp_size}"
+            )
+            num_layers_to_build = num_layers_per_pipeline_rank
+        else:
+            assert (
+                num_layers_per_pipeline_rank % vp_size == 0
+            ), f"num_layers_per_pipeline_rank {num_layers_per_pipeline_rank} \
+                should be divisible by vp_size {vp_size}"
+            num_layers_per_virtual_stage = num_layers_per_pipeline_rank // vp_size
 
-        num_layers_to_build = num_layers_per_virtual_stage
+            num_layers_to_build = num_layers_per_virtual_stage
 
     else:
         # Non-interleaved pipeline parallelism:
@@ -279,10 +292,12 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         self.pg_collection = pg_collection
         self.tp_group = pg_collection.tp
 
-        pp_group = self.pg_collection.pp if hasattr(self.pg_collection, 'pp') else None
+        pp_group = self.pg_collection.pp if hasattr(
+            self.pg_collection, 'pp') else None
         pp_rank = get_pg_rank(pp_group)
 
-        self.submodules = _get_block_submodules(config, spec, vp_stage, pp_rank)
+        self.submodules = _get_block_submodules(
+            config, spec, vp_stage, pp_rank)
         self.post_layer_norm = post_layer_norm
         self.pre_process = pre_process
         self.post_process = post_process
@@ -334,7 +349,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 self.config, self.vp_stage, get_pg_rank(self.pg_collection.pp)
             )  # 1-based index
             if self.config.heterogeneous_block_specs:
-                layer_config = self.config.get_config_for_layer(global_layer_number)
+                layer_config = self.config.get_config_for_layer(
+                    global_layer_number)
             else:
                 layer_config = self.config
 
@@ -426,7 +442,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
             # Get next layer's QKV norm weights (None for last layer)
             if i < len(self.layers) - 1:
-                next_qkv_norm_weights = self.layers[i + 1].get_qkv_layer_norm_weights()
+                next_qkv_norm_weights = self.layers[i +
+                                                    1].get_qkv_layer_norm_weights()
             else:
                 next_qkv_norm_weights = None
 
@@ -552,7 +569,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 chunk_end = min(
                     layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
                 )
-                hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
+                hidden_states, context = checkpoint_handler(
+                    custom(layer_idx, chunk_end))
 
                 # Feature extraction for uniform recompute: collect at end of each chunk
                 # Note: Only the last layer of each chunk can have features collected
@@ -581,7 +599,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     layer_idx >= recompute_skip_num_layers
                     and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
                 ):
-                    hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
+                    hidden_states, context = checkpoint_handler(
+                        custom(layer_idx, layer_idx + 1))
                 else:
                     hidden_states, context = custom(layer_idx, layer_idx + 1)(
                         hidden_states, attention_mask, context, context_mask, rotary_pos_emb
@@ -626,7 +645,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             if kwargs['inference_context'].is_static_batching():
                 using_cuda_graph = kwargs['inference_context'].is_decode_only()
             else:
-                using_cuda_graph = kwargs['inference_context'].using_cuda_graph_this_step()
+                using_cuda_graph = kwargs['inference_context'].using_cuda_graph_this_step(
+                )
 
             if using_cuda_graph:
                 return True
@@ -709,7 +729,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                   extract_layer_indices.
         """
 
-        inference_context = deprecate_inference_params(inference_context, inference_params)
+        inference_context = deprecate_inference_params(
+            inference_context, inference_params)
         # Remove 'dynamic_inference_decode_only' from kwargs if present
         # this is only used to uniquely identify decode and non-decode cuda graph
         # runners in the cuda graph manager
@@ -721,7 +742,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         # Calculate the global layer offset for this pipeline stage
         # This is needed to convert local layer indices to global indices for feature extraction
-        pp_group = self.pg_collection.pp if hasattr(self.pg_collection, 'pp') else None
+        pp_group = self.pg_collection.pp if hasattr(
+            self.pg_collection, 'pp') else None
         layer_offset = get_transformer_layer_offset(
             self.config, self.vp_stage, get_pg_rank(pp_group)
         )
@@ -749,7 +771,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         #   likely redundant, since p2p_communication.py (likely originator)
         #   already creates viewless tensors. That said, make_viewless_tensor()
         #   is called here to be future-proof and corner-case-proof.
-        hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
+        hidden_states = make_viewless_tensor(
+            inp=hidden_states, requires_grad=True, keep_graph=True)
 
         if self.config.sequence_parallel:
             rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
@@ -766,7 +789,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             use_outer_quantization_context = self.config.fp8_recipe == Fp8Recipe.delayed
             use_inner_quantization_context = self.config.fp8_recipe != Fp8Recipe.delayed
             outer_quantization_context = (
-                get_fp8_context(self.config) if use_outer_quantization_context else nullcontext()
+                get_fp8_context(
+                    self.config) if use_outer_quantization_context else nullcontext()
             )
         elif self.config.fp4:
             use_outer_quantization_context = False
@@ -840,7 +864,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                         and self.config.cpu_offloading
                         and self.group_prefetch_offload_commit_async is not None
                     ):
-                        hidden_states = self.group_prefetch_offload_commit_async(hidden_states)
+                        hidden_states = self.group_prefetch_offload_commit_async(
+                            hidden_states)
 
                     # Extract intermediate embeddings using global layer index
                     if (l_no + layer_offset) in extract_layer_indices:
@@ -848,7 +873,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         # Final layer norm.
         if self.final_layernorm is not None:
-            hidden_states = apply_module(self.final_layernorm)(cast(Tensor, hidden_states))
+            hidden_states = apply_module(self.final_layernorm)(
+                cast(Tensor, hidden_states))
             # TENorm produces a "viewed" tensor. This will result in schedule.py's
             # deallocate_output_tensor() throwing an error, so a viewless tensor is
             # created to prevent this.
@@ -906,7 +932,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         if self.config.heterogeneous_block_specs:
             non_homogeneous_layers = True
 
-        singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
+        singleton_local_shards = (metadata or {}).get(
+            'singleton_local_shards', False)
         if singleton_local_shards:
             if metadata is not None and metadata.get('non_homogeneous_layers') is False:
                 # non_homogeneous_layers=False was set explicitly - emit an override warning
@@ -926,7 +953,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             )
 
             global_layer_offset = layer.layer_number - 1  # self.layer_number starts at 1
-            state_dict_prefix = f'{layer_prefix}{global_layer_offset - offset}.'  # module list index in TransformerBlock # pylint: disable=line-too-long
+            # module list index in TransformerBlock # pylint: disable=line-too-long
+            state_dict_prefix = f'{layer_prefix}{global_layer_offset - offset}.'
             if non_homogeneous_layers:
                 sharded_prefix = f'{layer_prefix}{global_layer_offset}.'
                 sharded_pp_offset = []
@@ -938,7 +966,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             layer_sharded_state_dict = layer.sharded_state_dict(
                 state_dict_prefix, sharded_pp_offset, metadata
             )
-            replace_prefix_for_sharding(layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
+            replace_prefix_for_sharding(
+                layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
 
             sharded_state_dict.update(layer_sharded_state_dict)
 
