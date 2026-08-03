@@ -93,11 +93,35 @@ def _chimera_last(vp_stage, ignore_virtual):
     return (r == last_r and vp_stage == 0) or (r == 0 and vp_stage == 1)
 
 
+def _bitpipe_first(vp_stage, ignore_virtual):
+    from megatron.core import parallel_state as ps
+    r = ps.get_pipeline_model_parallel_rank()
+    p = ps.get_pipeline_model_parallel_world_size()
+    if ignore_virtual or vp_stage is None:
+        return r == 0 or r == p - 1
+    from megatron.core.pipeline_parallel.bitpipe_schedule import stage_of
+    return stage_of(p, r, vp_stage) == 0
+
+
+def _bitpipe_last(vp_stage, ignore_virtual):
+    from megatron.core import parallel_state as ps
+    r = ps.get_pipeline_model_parallel_rank()
+    p = ps.get_pipeline_model_parallel_world_size()
+    if ignore_virtual or vp_stage is None:
+        return r == 0 or r == p - 1
+    from megatron.core.pipeline_parallel.bitpipe_schedule import stage_of
+    return stage_of(p, r, vp_stage) == 2 * p - 1
+
+
 _RULES = {
     "zb_v":   (_zbv_first, _zbv_last),
     "v_min":  (_zbv_first, _zbv_last),
     "v_half": (_zbv_first, _zbv_last),
+    "dualpipev": (_zbv_first, _zbv_last),
     "chimera": (_chimera_first, _chimera_last),   # mirror layout, 2 replicas
+    "tessel_x": (_chimera_first, _chimera_last),
+    "bitpipe": (_bitpipe_first, _bitpipe_last),
+    "hanayo": (_zbv_first, _zbv_last),
 }
 
 

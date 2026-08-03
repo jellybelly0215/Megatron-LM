@@ -1367,14 +1367,34 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             vp_size = args.virtual_pipeline_model_parallel_size
             import os as _os
             _sched = _os.environ.get('PIPELINE_SCHEDULE')
-            _zbv = _sched in ('zb_v', 'v_min', 'v_half')
-            _chimera = _sched == 'chimera'
+            _zbv = _sched in ('zb_v', 'v_min', 'v_half', 'dualpipev', 'hanayo')
+            _chimera = _sched in ('chimera', 'tessel_x')
+            _bitpipe = _sched == 'bitpipe'
+            if _bitpipe:
+                from megatron.core.pipeline_parallel.bitpipe_schedule import (
+                    stage_of as _bp_stage,
+                )
+                _bp_p = get_pg_size(pg_collection.pp)
+                _bp_r = get_pg_rank(pg_collection.pp)
             for i in range(vp_size):
                 # Set pre_process and post_process only after virtual rank is set.
                 pre_process = is_pp_first_stage(pg_collection.pp) and is_vp_first_stage(
                     vp_stage=i, vp_size=vp_size
                 )
-                if _chimera:
+                if _bitpipe:
+                    # 4 chunks. The chunk holding stage 0 of its replica owns the
+                    # embedding; the chunk holding stage 2d-1 owns the loss head.
+                    # In a V layout BOTH ends of a replica land on the SAME rank:
+                    #   rank 0   : down embedding (c0) + down loss (c1)
+                    #   rank d-1 : up   embedding (c2) + up   loss (c3)
+                    #   middle   : neither, on all four chunks
+                    # (ZB-V had both on rank 0; chimera had them on 0 and d-1 but
+                    #  one each. BitPipe is both patterns at once.)
+                    assert vp_size == 4, "BitPipe requires vp_size == 4"
+                    _s = _bp_stage(_bp_p, _bp_r, i)
+                    pre_process = (_s == 0)
+                    post_process = (_s == 2 * _bp_p - 1)
+                elif _chimera:
                     # Two model REPLICAS, each a complete d-stage pipeline:
                     #   chunk0 = replica0 stage r      -> pre iff r==0   , post iff r==d-1
                     #   chunk1 = replica1 stage d-1-r  -> pre iff r==d-1 , post iff r==0
@@ -1703,7 +1723,7 @@ def setup_model_and_optimizer(
     # weights. Without this they are two different models and training silently
     # produces garbage (the loss still goes down). Idempotent under --load.
     import os as _os
-    if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
+    if _os.environ.get('PIPELINE_SCHEDULE') in ('chimera', 'tessel_x'):
         from megatron.core.pipeline_parallel.chimera_replica import (
             sync_replica_weights, assert_replicas_identical)
         sync_replica_weights(unwrapped_model)
@@ -1720,6 +1740,41 @@ def setup_model_and_optimizer(
         # chunk0 over ranks 0..d-1 covers stages 0..d-1 exactly once.
         for p in unwrapped_model[1].parameters():
             p.shared = True
+    if _os.environ.get('PIPELINE_SCHEDULE') == 'bitpipe':
+        from megatron.core.pipeline_parallel.bitpipe_replica import (
+            sync_replica_weights, assert_replicas_identical)
+        from megatron.core.pipeline_parallel.bitpipe_schedule import (
+            C_UP0, C_UP1, N_CHUNKS)
+        assert len(unwrapped_model) == N_CHUNKS, (
+            f"bitpipe needs {N_CHUNKS} chunks, got {len(unwrapped_model)}")
+
+        # _set_random_seed uses seed + 100*pp_rank, so the two copies of a stage
+        # start from DIFFERENT weights. Without this they are two different models
+        # and training silently produces garbage (the loss still goes down).
+        # Idempotent under --load.
+        sync_replica_weights(unwrapped_model)
+
+        # The UP replica's chunks are the second copy in a distributed checkpoint.
+        for c in (C_UP0, C_UP1):
+            _chimera_mark_chunk1_as_replica(
+                model[c])   # name is chimera's; the
+            # function is generic
+        assert_replicas_identical(unwrapped_model, tag='after init sync')
+
+        # Count each pipeline stage ONCE in the global grad norm. After the
+        # stage-replica all-reduce both copies of a stage carry identical
+        # gradients, so summing over all four chunks squares-and-adds every stage
+        # twice: ||g|| comes out sqrt(2) too large, which silently tightens
+        # --clip-grad for bitpipe only (measured for chimera: 17.851 vs 12.623,
+        # ratio 1.41414 vs sqrt(2)=1.41421).
+        # Marking the UP chunks 'shared' reuses megatron's tied-embedding
+        # mechanism: excluded from grads_for_norm, still clipped.
+        # DOWN chunks c0 (stages 0..p-1) and c1 (stages p..2p-1) over ranks
+        # 0..p-1 cover every stage exactly once -- verified by
+        # verify_bitpipe_layout.py's `coverage x2`, of which c0+c1 is one layer.
+        for c in (C_UP0, C_UP1):
+            for prm in unwrapped_model[c].parameters():
+                prm.shared = True
     one_logger and one_logger.log_metrics(
         {"app_build_optimzer_start_time": one_logger_utils.get_timestamp_in_ms()})
     if skip_optimizer:
@@ -2937,6 +2992,11 @@ def train(
     import os as _os
     if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
         from megatron.core.pipeline_parallel.chimera_replica import (
+            wrap_finalize_model_grads)
+        config.finalize_model_grads_func = wrap_finalize_model_grads(
+            finalize_model_grads)
+    elif _os.environ.get('PIPELINE_SCHEDULE') == 'bitpipe':      # <-- 추가
+        from megatron.core.pipeline_parallel.bitpipe_replica import (
             wrap_finalize_model_grads)
         config.finalize_model_grads_func = wrap_finalize_model_grads(
             finalize_model_grads)

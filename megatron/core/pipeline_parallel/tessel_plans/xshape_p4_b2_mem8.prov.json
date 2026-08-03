@@ -1,0 +1,27 @@
+{
+    "upstream": "https://github.com/zhiqi-0/Tessel",
+    "upstream_sha": "44f72c35e8bb725172a2a013e43d2ec6dda7f5f1",
+    "placement": "xshape",
+    "pp": 4,
+    "forward_span": 1,
+    "backward_span": 2,
+    "backward_span_note": "no activation recomputation in this harness: backward is dgrad + wgrad ~= 2x forward. Upstream cases_tessel.py uses 3, which assumes per-layer recompute.",
+    "memory_budget": 8,
+    "memory_unit": "one chunk-activation (+1 per F, -1 per B)",
+    "NR": 4,
+    "min_megatron_M": 8,
+    "search_seconds": 17.7,
+    "search_fn": "compose_n(nr=4)",
+    "peak_memory_per_device": [
+        4,
+        6,
+        5,
+        4
+    ],
+    "bubble_by_megatron_M": {
+        "8": 0.2941,
+        "16": 0.1724,
+        "32": 0.0943,
+        "64": 0.0495
+    }
+}

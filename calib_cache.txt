@@ -1,0 +1,18 @@
+cell                                  cache=0    cache=1      delta   expected   match
+--------------------------------------------------------------------------------------
+  [v_min M=8 cache=0] OK median=709.8 peak=4812
+  [v_min M=8 cache=1] OK median=695.2 peak=4812
+medium seq1024 mbs1 gbs8 M8 v_min       709.8      695.2       14.6       25.4      NO
+  [v_min M=32 cache=0] OK median=3276.1 peak=4812
+  [v_min M=32 cache=1] OK median=3001.4 peak=4812
+medium seq1024 mbs1 gbs32 M32 v_min     3276.1     3001.4      274.7      311.9     yes
+  [v_min M=64 cache=0] OK median=7415.1 peak=4812
+  [v_min M=64 cache=1] OK median=6041.9 peak=4812
+medium seq1024 mbs1 gbs64 M64 v_min     7415.1     6041.9     1373.2     1223.6     yes
+
+summary
+  medium seq1024 mbs1 gbs8 M8 v_min  cached is   2.1% faster  (15 ms, predicted 25 ms, match=NO)
+  medium seq1024 mbs1 gbs32 M32 v_min cached is   8.4% faster  (275 ms, predicted 312 ms, match=yes)
+  medium seq1024 mbs1 gbs64 M64 v_min cached is  18.5% faster  (1373 ms, predicted 1224 ms, match=yes)
+
+Compare cache=0 against the corresponding row already in the CSV: they should agree, which is what proves the CSV is the 'before' state.

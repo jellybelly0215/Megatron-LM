@@ -10,6 +10,8 @@ chunk). To compare ZB-V (V-shape build) against 1f1b (staircase build), we remap
 Global layer offset (PP=4, VP=2, num_layers=8, 1 layer per virtual chunk):
   staircase (1f1b/interleaved): offset(chunk, rank) = chunk*P + rank
   v-shape   (zb_v):             chunk0 -> rank ;  chunk1 -> P + (P-1-rank)
+  bitpipe (4 chunks, L/(2P) each, every global layer covered TWICE):
+      c0 -> rank ; c1 -> 2P-1-rank ; c2 -> P-1-rank ; c3 -> P+rank
 
 Usage:
   layer_wgrad_compare.py --a DIR_A --map-a {staircase|vshape} \
@@ -32,12 +34,24 @@ def rank_of(path):
 def global_layer(mapping, chunk, rank, local_layer, P, layers_per_chunk):
     if mapping == "staircase":
         base = (chunk * P + rank) * layers_per_chunk
-    elif mapping == "vshape":
+    elif mapping in ("vshape", "dualpipev"):
         if chunk % 2 == 0:
             eff = rank
         else:
             eff = P - 1 - rank
         base = (chunk * P + eff) * layers_per_chunk
+    elif mapping == "bitpipe":
+        # 4 chunks = 2 REPLICAS x 2 V chunks. Each chunk is HALF a pipeline stage
+        # (L/(2P) layers) because a replica is a 2P-stage V. Both replicas span
+        # the SAME global layer range, so every global index appears TWICE --
+        # same situation as chimera, but with 4 chunks and half-size chunks.
+        # stage_of(): c0 = r, c1 = 2P-1-r, c2 = P-1-r, c3 = P+r.  See
+        # bitpipe_schedule.stage_of -- keep these two in sync.
+        stage = {0: rank,
+                 1: 2 * P - 1 - rank,
+                 2: P - 1 - rank,
+                 3: P + rank}[chunk]
+        base = stage * layers_per_chunk
     elif mapping == "chimera":
         # Two model REPLICAS, not two slices of one model:
         #   chunk0 = replica0 stage rank ; chunk1 = replica1 stage (P-1-rank)
@@ -120,10 +134,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--a", required=True)
     ap.add_argument("--map-a", required=True,
-                    choices=["staircase", "vshape", "chimera"])
+                    choices=["staircase", "vshape", "chimera", "bitpipe", "dualpipev"])
     ap.add_argument("--b", required=True)
     ap.add_argument("--map-b", required=True,
-                    choices=["staircase", "vshape", "chimera"])
+                    choices=["staircase", "vshape", "chimera", "bitpipe", "dualpipev"])
     ap.add_argument("--iter", type=int, default=1)
     ap.add_argument("--pp", type=int, default=4)
     ap.add_argument("--vp", type=int, default=2)
@@ -138,10 +152,10 @@ def main():
                          "which is the right bar for schedules that preserve the "
                          "gradient accumulation ORDER (zb_v / v_min / v_half: one "
                          "device accumulates all M microbatches ascending). "
-                         "Chimera splits a stage's gradient across two replicas "
-                         "and re-sums it, so fp32 reassociation makes bit-identity "
-                         "impossible; use 1e-5 there (~100x fp32 eps, still ~4 "
-                         "orders below any structural error).")
+                         "Chimera and BitPipe split a stage's gradient across two "
+                         "replicas and re-sum it, so fp32 reassociation makes "
+                         "bit-identity impossible; use 1e-5 there (~100x fp32 eps, "
+                         "still ~4 orders below any structural error).")
     args = ap.parse_args()
 
     def _lpc(vp, mapping):
@@ -149,6 +163,12 @@ def main():
         # L/P layers. Every other mapping slices one model into P*VP chunks.
         if mapping == "chimera":
             return max(args.nlayers // args.pp, 1)
+        if mapping == "bitpipe":
+            # A BitPipe chunk is HALF a stage: each replica is a 2P-stage V.
+            # Using chimera's L/P here would double the layer span per chunk --
+            # the shapes still match, so nothing crashes, and the comparison
+            # silently pairs the WRONG global layers.
+            return max(args.nlayers // (2 * args.pp), 1)
         lpc = args.nlayers // (args.pp * vp)
         return lpc if lpc >= 1 else 1
 
@@ -164,15 +184,16 @@ def main():
         if not dd:
             continue
         bad = [x for x in dd if x[3] != 0.0]
-        label = "replica copies" if mp == "chimera" else "duplicate keys"
+        label = ("replica copies" if mp in ("chimera", "bitpipe")
+                 else "duplicate keys")
         if bad:
             print(f"  [{tag}] {len(bad)}/{len(dd)} {label} DIFFER "
                   f"(max |d| = {max(x[3] for x in bad):.3e})")
             for k, r, n, d in bad[:5]:
                 print(f"      {str(k):46s} rank{r} {n} |d|={d:.3e}")
-            if mp == "chimera":
+            if mp in ("chimera", "bitpipe"):
                 print("      -> stage-replica all-reduce did not equalise the two "
-                      "replicas; check wrap_finalize_model_grads / _chunk_order")
+                      "replicas; check wrap_finalize_model_grads / chunk_order")
         else:
             print(f"  [{tag}] {len(dd)} {label}: all identical")
 
@@ -199,9 +220,15 @@ def main():
             continue
         a = ta.float().reshape(-1)
         b = tb.float().reshape(-1)
-        na = a.norm().item()
-        nb = b.norm().item()
-        cos = (torch.dot(a, b).item() / (na * nb)
+        # cos/norm in float64: a 38.6M-element fp32 dot product accumulates enough
+        # error to report cos = +1.003, which is impossible and reads as a bug in
+        # the schedule rather than in the metric. rel below stays fp32 -- that is
+        # the quantity being judged and it must not change.
+        a64 = a.double()
+        b64 = b.double()
+        na = a64.norm().item()
+        nb = b64.norm().item()
+        cos = (torch.dot(a64, b64).item() / (na * nb)
                ) if (na > 0 and nb > 0) else float('nan')
         nr = (nb / na) if na > 0 else float('inf')
         rels[k] = (cos, nr)

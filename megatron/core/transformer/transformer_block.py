@@ -168,7 +168,8 @@ def get_num_layers_to_build(
         # Stage 1: [2, 3]  [6, 7]
 
         import os as _os
-        if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
+        _sched = _os.environ.get('PIPELINE_SCHEDULE')
+        if _sched == 'chimera':
             # CHIMERA IS NOT INTERLEAVING. Its two chunks are two MODEL REPLICAS
             # (down pipeline / up pipeline), not two slices of one model, so each
             # chunk is a FULL pipeline stage:
@@ -179,6 +180,27 @@ def get_num_layers_to_build(
                 f"Chimera (f=1) requires exactly 2 model chunks, got vp_size={vp_size}"
             )
             num_layers_to_build = num_layers_per_pipeline_rank
+        elif _sched == 'bitpipe':
+            # BitPipe: 4 chunks/rank = 2 REPLICAS x 2 V chunks. A chunk is HALF a
+            # pipeline stage -> L/(2d).
+            #   mcore with vp_size=4 computes L/(4d)  -- half of what we need
+            #   the chimera branch computes L/d       -- double
+            # Both wrong, in opposite directions, and NEITHER CRASHES: you just
+            # silently build the wrong model, and every downstream check
+            # (checkpoint load, wgrad compare) becomes meaningless.
+            # A rank ends up with 4 * L/(2d) = 2L/d layers, which IS BitPipe's
+            # 2*Mtheta weight cost (paper Table 2) -- not a bug.
+            assert vp_size == 4, (
+                f"BitPipe requires exactly 4 model chunks, got vp_size={vp_size}. "
+                f"Pass --num-virtual-stages-per-pipeline-rank 4."
+            )
+            assert num_layers_per_pipeline_rank % 2 == 0, (
+                f"BitPipe needs num_layers divisible by 2*PP: L/PP="
+                f"{num_layers_per_pipeline_rank} is odd (num_layers="
+                f"{config.num_layers}, PP={config.pipeline_model_parallel_size}). "
+                f"Each replica is a 2*PP-stage V pipeline."
+            )
+            num_layers_to_build = num_layers_per_pipeline_rank // 2
         else:
             assert (
                 num_layers_per_pipeline_rank % vp_size == 0

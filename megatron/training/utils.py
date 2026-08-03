@@ -450,16 +450,16 @@ def _is_loss_rank():
     """
     import os as _os
     _sched = _os.environ.get('PIPELINE_SCHEDULE')
-    if _sched == 'chimera':
-        # Chimera has TWO loss stages: rank0/chunk1 (replica1) and
-        # rank d-1/chunk0 (replica0), each holding half the microbatches.
-        # Picking rank0 matches ZB-V by coincidence, not by the same reason:
-        # here rank0 owns only ONE of the two loss heads, so the printed value
-        # is half the loss until the executor all-reduces across {0, d-1}.
-        # See step 4. Gradients are unaffected (separate path).
+    if _sched in ('chimera', 'bitpipe'):
+        # Two loss heads, each holding M/2 microbatches:
+        #   chimera : rank0/chunk1 (replica1) and rank d-1/chunk0 (replica0)
+        #   bitpipe : rank0/c1     (down)     and rank d-1/c3     (up)
+        # rank0 is picked for both, but the printed value is fine: training_step
+        # divides by the actual number of loss entries, not num_microbatches
+        # (measured for chimera; the prediction that it would show half was WRONG).
         from megatron.core import parallel_state
         return parallel_state.get_pipeline_model_parallel_rank() == 0
-    if _sched in ('zb_v', 'v_min', 'v_half'):
+    if _sched in ('zb_v', 'v_min', 'v_half', 'dualpipev', 'hanayo'):
         from megatron.core import parallel_state
         return parallel_state.get_pipeline_model_parallel_rank() == 0
     return is_last_rank()

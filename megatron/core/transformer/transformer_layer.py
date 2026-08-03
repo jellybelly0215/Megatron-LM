@@ -194,14 +194,55 @@ def get_transformer_layer_offset(
                     stage = pp_rank if vp_stage == 0 else (
                         pp_size - 1 - pp_rank)
                     offset = stage * num_layers_per_pipeline_rank
-                elif _sched in ('zb_v', 'v_min', 'v_half'):
+                elif _sched == 'bitpipe':
                     pp_size = config.pipeline_model_parallel_size
-                    assert vp_size == 2, "ZB-V requires virtual_pipeline_model_parallel_size == 2"
+                    assert vp_size == 4, "BitPipe requires vp_size == 4"
+                    # A chunk is half a stage: L/(2d). Do NOT reuse
+                    # num_layers_per_virtual_rank -- at vp_size=4 that is L/(4d),
+                    # the same 2x trap as #1, and here it makes chunks OVERLAP
+                    # instead of tile.
+                    lpc = num_layers_per_pipeline_rank // 2
+                    # local import: avoids a circular import at module load time
+                    from megatron.core.pipeline_parallel.bitpipe_schedule import (
+                        stage_of as _bp_stage,
+                    )
+                    # stage_of returns the stage WITHIN the chunk's own replica
+                    # (0..2d-1). Both replicas span the same global layer range,
+                    # so every global layer index appears exactly TWICE across
+                    # the job -- that is the 'coverage x2' check in the verifier.
+                    offset = _bp_stage(pp_size, pp_rank, vp_stage) * lpc
+                elif _sched in ('zb_v', 'v_min', 'v_half', 'dualpipev'):
+                    pp_size = config.pipeline_model_parallel_size
+                    assert vp_size == 2, (
+                        f"{_sched} requires virtual_pipeline_model_parallel_size == 2, "
+                        f"got {vp_size}"
+                    )
                     if vp_stage == 0:
                         group = pp_rank
                     else:
                         group = 2 * pp_size - 1 - pp_rank
                     offset = group * num_layers_per_virtual_rank
+                elif _sched == 'hanayo':
+                    # Hanayo (Liu et al., SC'23): W waves = 2W chunks per device,
+                    # S = 2*PP*W stages stacked as W V's. W=1 is exactly the ZB-V
+                    # layout, which is why this cannot simply join the branch
+                    # above: that one asserts vp_size == 2 and W is a SWEPT axIS.
+                    pp_size = config.pipeline_model_parallel_size
+                    assert vp_size % 2 == 0, (
+                        f"Hanayo needs an even chunk count vp_size = 2W, got "
+                        f"{vp_size}"
+                    )
+                    # num_layers_per_virtual_rank IS the chunk size here:
+                    #   L/(PP*vp) = L/(PP*2W)
+                    # Do NOT substitute num_layers_per_pipeline_rank the way the
+                    # chimera branch does, and do NOT halve it the way bitpipe
+                    # does -- both are correct for their own chunk geometry and
+                    # wrong here, and neither crashes.
+                    from megatron.core.pipeline_parallel.hanayo_schedule import (
+                        stage_of as _hy_stage,
+                    )
+                    offset = _hy_stage(pp_size, vp_size // 2, pp_rank,
+                                       vp_stage) * num_layers_per_virtual_rank
                 else:
                     offset = vp_stage * total_virtual_chunks + (
                         pp_rank * num_layers_per_virtual_rank

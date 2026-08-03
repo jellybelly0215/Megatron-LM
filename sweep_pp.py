@@ -77,10 +77,43 @@ VSHAPE_POLICIES = ['v_min', 'v_half']
 #    configs. That is the scheme's stated trade-off, not an implementation bug.
 CHIMERA_POLICY = 'chimera'
 CHIMERA_VP = 2
+# BitPipe (Wu, Chen, Yu, AAAI'25): TWO MODEL REPLICAS, each a 2*PP-stage V
+# pipeline -> FOUR model chunks per rank.
+#  - Layer condition is layers % (PP*2) == 0, the SAME as the V-shape family and
+#    STRICTER than chimera's layers % PP == 0: a BitPipe chunk is HALF a stage
+#    (L/(2*PP)), so 'small' (12 layers) cannot run it even though chimera can.
+#    It is therefore yielded inside the V-shape block, not chimera's.
+#  - vp_size is 4, but the divisibility is on 2*PP, not 4*PP: the four chunks are
+#    2 replicas x 2 V chunks, and both replicas span the same layer range.
+#  - Costs 2*M_theta weights like chimera, and exactly 2x chimera's p2p volume
+#    (4(D-1) cross-device messages per microbatch vs 2(D-1)); expect OOM in
+#    roughly chimera's cells and a comm penalty on this TCP box.
+BITPIPE_POLICY = 'bitpipe'
+BITPIPE_VP = 4
+# Ablation label: identical schedule, eager gradient sync OFF (paper Fig 5a).
+# A separate policy string keeps the CSV key distinct; POLICY_ENV maps it back to
+# PIPELINE_SCHEDULE=bitpipe plus the kill-switch.
+BITPIPE_NOEAGER = 'bitpipe_noeager'
+BITPIPE_POLICIES = (BITPIPE_POLICY, BITPIPE_NOEAGER)
+# Extra env per policy LABEL (applied after PIPELINE_SCHEDULE=pol, so it can
+# override it). Lets one label mean "same schedule, one knob flipped".
+POLICY_ENV = {
+    BITPIPE_NOEAGER: dict(PIPELINE_SCHEDULE=BITPIPE_POLICY,
+                          BITPIPE_EAGER_SYNC='0'),
+}
+DUALPIPEV_POLICY = 'dualpipev'
+DUALPIPEV_VP = 2
+DUALPIPEV_MIN_M = PP * 2
 ZB_POLICIES = set(ZBH_POLICIES) | {ZBV_POLICY}
+HANAYO_POLICY = 'hanayo'
 
 # Policies this invocation should (re)run; None = the whole grid.
-RERUN_POLICIES = None
+# This pass adds BitPipe only: the other ten policies' rows already exist and
+# must not be re-measured (their numbers are what the paper's tables cite).
+# Flip to [BITPIPE_NOEAGER] for the eager-sync ablation -- and consider trimming
+# MODELS/BATCH first, since the measured overlap window is O(PP) compute nodes
+# and independent of M, so the ablation only needs a few representative cells.
+RERUN_POLICIES = [HANAYO_POLICY]
 
 ITER_RE = re.compile(r'elapsed time per iteration \(ms\):\s*([\d.]+)')
 MEM_RE = re.compile(r'max allocated:\s*([\d.]+)')
@@ -89,6 +122,11 @@ OOM_RE = re.compile(
     re.I)
 CSV_FIELDS = ['model', 'seq', 'gbs', 'mbs', 'M', 'policy', 'vp',
               'median_ms', 'mean_ms', 'e2e_s', 'peak_MB', 'status']
+
+
+def hanayo_waves(layers):
+    """Valid vp = 2W values, i.e. the even wave-compatible chunk counts."""
+    return [vp for vp in vp_candidates(layers) if vp % 2 == 0]
 
 
 def vp_candidates(layers):
@@ -111,10 +149,30 @@ def cells():
                     # ZB-H1/H2: non-VP, vp=0
                     yield (model, seq, mbs, gbs, M, pol, 0)
                 # ZB-V: fixed 2 chunks; needs layers divisible by PP*2.
+                for vp in hanayo_waves(layers):
+                    yield (model, seq, mbs, gbs, M, HANAYO_POLICY, vp)
                 if layers % (PP * ZBV_VP) == 0:
                     yield (model, seq, mbs, gbs, M, ZBV_POLICY, ZBV_VP)
                     for pol in VSHAPE_POLICIES:              # ← 추가: v_min, v_half
                         yield (model, seq, mbs, gbs, M, pol, ZBV_VP)
+                    # BitPipe shares the V-shape layer condition (a chunk is
+                    # L/(2*PP)), so it belongs HERE and not in chimera's block.
+                    for pol in BITPIPE_POLICIES:
+                        yield (model, seq, mbs, gbs, M, pol, BITPIPE_VP)
+                    # DualPipeV shares the V-shape LAYER condition above but adds
+                    # a MICROBATCH one, so it is gated here rather than by
+                    # widening the enclosing `if`: zb_v / v_min / v_half / bitpipe
+                    # must keep running at M=4.
+                    if M >= DUALPIPEV_MIN_M:
+                        yield (model, seq, mbs, gbs, M, DUALPIPEV_POLICY,
+                               DUALPIPEV_VP)
+                    # M=4 (== PP) is skipped: step_4 = -3, structurally
+                    # impossible for this schedule, NOT an implementation limit.
+                    # That drops 40 of the V-shape family's 120 cells -- and with
+                    # them the ONLY mbs=16 cells, so the large-message end of the
+                    # activation axis is not covered for this policy. Must be
+                    # stated as a coverage constraint when judging, exactly like
+                    # bitpipe's `small` exclusion.
                 # Chimera: weaker layer condition, so NOT nested in the block
                 # above -- it also covers models where layers % (PP*2) != 0.
                 if layers % PP == 0:
@@ -129,6 +187,13 @@ def build_cmd(model, seq, mbs, gbs, pol, vp, a):
     env = dict(os.environ)
     env.update(NCCL_P2P_DISABLE='1', NCCL_SHM_DISABLE='1',
                PIPELINE_SCHEDULE=pol)
+    # Label -> real schedule + knobs (e.g. bitpipe_noeager). Applied AFTER
+    # PIPELINE_SCHEDULE=pol so it can override it.
+    env.update(POLICY_ENV.get(pol, {}))
+    # Popped for EVERY policy, and it matters most for bitpipe: with
+    # CUDA_DEVICE_MAX_CONNECTIONS=1 all kernels share one hardware queue, which
+    # serialises the async replica all-reduce against compute and makes the
+    # eager-sync ablation measure nothing.
     env.pop('CUDA_DEVICE_MAX_CONNECTIONS', None)  # TP=1: unnecessary
     cmd = [
         'torchrun', f'--nproc_per_node={PP}', a.script,
@@ -178,16 +243,27 @@ def build_cmd(model, seq, mbs, gbs, pol, vp, a):
         # get_num_layers_to_build already overrides that. Every verified chimera
         # run used this flag.
         cmd += ['--num-virtual-stages-per-pipeline-rank', str(CHIMERA_VP)]
-    elif pol in (ZBV_POLICY, *VSHAPE_POLICIES):
+    elif pol in BITPIPE_POLICIES:
+        # Same reasoning as chimera: --num-layers-per-virtual-pipeline-stage
+        # derives vp_size = layers // (PP * n) and is the wrong quantity here.
+        # A BitPipe chunk holds layers//(2*PP), which
+        # get_num_layers_to_build overrides; what mcore needs told is only the
+        # CHUNK COUNT. Passing the other flag would silently build vp=2.
+        cmd += ['--num-virtual-stages-per-pipeline-rank', str(BITPIPE_VP)]
+    elif pol in (ZBV_POLICY, *VSHAPE_POLICIES, DUALPIPEV_POLICY):
         cmd += ['--num-layers-per-virtual-pipeline-stage',
                 str(c['layers'] // (PP * ZBV_VP))]
+    elif pol == HANAYO_POLICY:
+        cmd += ['--num-layers-per-virtual-pipeline-stage',
+                str(c['layers'] // (PP * vp))]
     return cmd, env
 
 
 def vp_field(pol, vp):
     """CSV vp value: numeric for chunked policies (interleaved/looped_bfs/zb_v),
     empty for single-chunk policies (gpipe/1f1b/zb_h1/zb_h2)."""
-    if pol in VP_POLICIES or pol in (ZBV_POLICY, *VSHAPE_POLICIES, CHIMERA_POLICY):
+    if pol in VP_POLICIES or pol in (ZBV_POLICY, *VSHAPE_POLICIES,
+                                     CHIMERA_POLICY, *BITPIPE_POLICIES, DUALPIPEV_POLICY, HANAYO_POLICY):
         return vp
     return ''
 
@@ -314,6 +390,11 @@ def main():
         f.flush()
 
     total = len(all_cells)
+    # BUG FIX: this was never initialised, so the FIRST cell to report ERROR
+    # raised UnboundLocalError and killed the sweep instead of tripping the
+    # 3-strike abort guard. It only stayed hidden because no ERROR occurred after
+    # the guard was added.
+    consecutive_err = 0
     print(f"total cells: {total} | already done: {len(done)}", flush=True)
     for i, (model, seq, mbs, gbs, M, pol, vp) in enumerate(all_cells, 1):
         # Scope of this run: the three policies whose median_ms carried the
@@ -347,9 +428,6 @@ def main():
                 break
         else:
             consecutive_err = 0
-        f.flush()
-        print(
-            f"   -> {row['status']} median={row['median_ms']} peak={row['peak_MB']}", flush=True)
     f.close()
     print("\nSWEEP COMPLETE", flush=True)
 

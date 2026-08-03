@@ -1673,11 +1673,53 @@ def _chimera_stage_check(ignore_virtual, vp_stage, want_first):
     return (r == last_r and vp_stage == 0) or (r == 0 and vp_stage == 1)
 
 
+def _bitpipe_stage_check(ignore_virtual, vp_stage, want_first):
+    """BitPipe first/last-stage predicate.
+
+    4 chunks per rank. The chunk holding stage 0 of its replica owns an
+    embedding; the chunk holding stage 2p-1 owns a loss head. In the V layout
+    both ends of a replica sit on the SAME rank:
+        first stage = (rank 0, c0)   or (rank p-1, c2)
+        last  stage = (rank 0, c1)   or (rank p-1, c3)
+    So ranks 0 and p-1 are BOTH a first and a last stage -- same rank-granular
+    answer as chimera, different chunk-granular answer. Both are derived from
+    bitpipe_schedule.stage_of() so the stage table exists in exactly one place.
+
+    BITPIPE_STRICT_STAGE=1 turns every ignore_virtual call into an assertion.
+    That is the audit tool for chasing a wrong-rank bug: it enumerates the call
+    sites that cannot distinguish the four chunks. NOT safe to leave on --
+    initialization legitimately asks the rank-granular question.
+    """
+    import os as _os
+    r = get_pipeline_model_parallel_rank()
+    p = get_pipeline_model_parallel_world_size()
+    vp_size = get_virtual_pipeline_model_parallel_world_size()
+
+    if vp_size is None:                  # defensive: bitpipe without VP is invalid
+        return r == (0 if want_first else p - 1)
+    assert vp_size == 4, "BitPipe requires vp_size == 4"
+
+    if ignore_virtual or vp_stage is None:
+        if _os.environ.get('BITPIPE_STRICT_STAGE') == '1':
+            raise AssertionError(
+                f"bitpipe: is_pipeline_{'first' if want_first else 'last'}_stage "
+                f"called without vp_stage (ignore_virtual={ignore_virtual}). "
+                f"Rank {r} hosts up to both roles; the caller must say which chunk."
+            )
+        return r == 0 or r == p - 1
+
+    from megatron.core.pipeline_parallel.bitpipe_schedule import stage_of
+    s = stage_of(p, r, vp_stage)
+    return s == 0 if want_first else s == 2 * p - 1
+
+
 def is_pipeline_first_stage(ignore_virtual=True, vp_stage=None):
     """Return True if in the first pipeline model-parallel stage, False otherwise."""
     import os as _os
     if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
         return _chimera_stage_check(ignore_virtual, vp_stage, want_first=True)
+    if _os.environ.get('PIPELINE_SCHEDULE') == 'bitpipe':          # <-- 추가
+        return _bitpipe_stage_check(ignore_virtual, vp_stage, want_first=True)
     if not ignore_virtual and get_virtual_pipeline_model_parallel_world_size() is not None:
         assert vp_stage is not None, "vp_stage must be passed if virtual pipeline is enabled"
 
@@ -1692,7 +1734,22 @@ def is_pipeline_last_stage(ignore_virtual=True, vp_stage=None):
     _sched = _os.environ.get('PIPELINE_SCHEDULE')
     if _sched == 'chimera':
         return _chimera_stage_check(ignore_virtual, vp_stage, want_first=False)
-    if _sched in ('zb_v', 'v_min', 'v_half'):
+    if _sched == 'bitpipe':                                        # <-- 추가
+        return _bitpipe_stage_check(ignore_virtual, vp_stage, want_first=False)
+    if _sched == 'hanayo':
+        # Same rule as the V-shape family -- the true last stage is (rank0, last
+        # chunk) -- but vp_size is 2W and the branch below asserts it is 2.
+        vp_size = get_virtual_pipeline_model_parallel_world_size()
+        if vp_size is None:
+            return get_pipeline_model_parallel_rank() == (
+                get_pipeline_model_parallel_world_size() - 1)
+        assert vp_size % 2 == 0, f"Hanayo needs vp_size = 2W even, got {vp_size}"
+        if ignore_virtual:
+            return get_pipeline_model_parallel_rank() == 0
+        assert vp_stage is not None, "vp_stage required when VP is enabled"
+        return (get_pipeline_model_parallel_rank() == 0
+                and vp_stage == vp_size - 1)
+    if _sched in ('zb_v', 'v_min', 'v_half', 'dualpipev'):
         # if _os.environ.get('PIPELINE_SCHEDULE') in ('zb_v', 'v_min', 'v_half'):
         # ZB-V: loss(=진짜 last)는 물리 stage0 / chunk1(vp_stage==1).
         # V자라 출력이 stage0으로 돌아옴. vp_stage 판정을 물리 stage와 무관하게 적용.

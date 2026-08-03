@@ -299,7 +299,18 @@ def get_forward_backward_func(pp_size: Optional[int] = None, vp_size: Optional[i
 
     if pp_size > 1:
         _sched = os.environ.get('PIPELINE_SCHEDULE', '1f1b')
-        if _sched == 'chimera':
+        if _sched == 'hanayo':
+            forward_backward_func = forward_backward_hanayo_pipelining
+        elif _sched == 'dualpipev':
+            forward_backward_func = forward_backward_dualpipev_pipelining
+        elif _sched == 'bitpipe':
+            forward_backward_func = forward_backward_bitpipe_pipelining
+        elif _sched == 'chimera':
+            forward_backward_func = forward_backward_chimera_pipelining
+        elif _sched == 'tessel_x':
+            # SAME executor as chimera: same placement, same 2 chunks, same
+            # wire directions, same replica all-reduce. Only the node ORDER
+            # differs, and the executor is comm-node-driven.
             forward_backward_func = forward_backward_chimera_pipelining
         elif _sched in ('zb_h1', 'zb_h2'):
             forward_backward_func = partial(
@@ -318,7 +329,8 @@ def get_forward_backward_func(pp_size: Optional[int] = None, vp_size: Optional[i
         # a different schedule runs, nothing errors, the measurement is silently
         # wrong. Assert instead of trusting the chain above.
         assert not (
-            _sched in ('zb_h1', 'zb_h2', 'zb_v', 'v_min', 'v_half', 'chimera')
+            _sched in ('zb_h1', 'zb_h2', 'zb_v', 'v_min',
+                       'v_half', 'chimera', 'tessel_x', 'bitpipe', 'dualpipev', 'hanayo')
             and forward_backward_func in (
                 forward_backward_pipelining_with_interleaving,
                 forward_backward_pipelining_without_interleaving)
@@ -3901,6 +3913,12 @@ def forward_backward_chimera_pipelining(
     pp_size = p2p_communicator.total_stages
     rank = p2p_communicator.current_stage
     nodes = build_chimera_schedule(pp_size, num_microbatches)[rank]
+    if os.environ.get('PIPELINE_SCHEDULE') == 'tessel_x':
+        from megatron.core.pipeline_parallel.tessel_schedule import (
+            build_tessel_schedule)
+        nodes = build_tessel_schedule(pp_size, num_microbatches)[rank]
+    else:
+        nodes = build_chimera_schedule(pp_size, num_microbatches)[rank]
 
     import sys as _sys
     _dbg = os.environ.get('CHIMERA_DEBUG') == '1'
@@ -4104,6 +4122,1853 @@ def forward_backward_chimera_pipelining(
         # NOTE: config.finalize_model_grads_func is wrapped in training.py to run
         # chimera_replica.allreduce_stage_replica_grads() first. Without that
         # wrapper each replica keeps only its own half of the batch gradient.
+        config.finalize_model_grads_func(
+            model,
+            total_num_tokens if config.calculate_per_token_loss else None,
+            pg_collection=pg_collection,
+            force_all_reduce=force_all_reduce,
+        )
+
+    if config.timers is not None:
+        config.timers('forward-backward').stop()
+
+    return forward_data_store
+
+# ============================================================================
+# APPEND THIS TO THE END OF megatron/core/pipeline_parallel/schedules.py
+# ============================================================================
+# BitPipe (Wu, Chen, Yu, AAAI'25): two V-shaped interleaved pipelines in opposite
+# directions. 4 model chunks per rank, comm-node-driven.
+#
+# RELATION TO THE EXISTING EXECUTORS
+#   forward_backward_vshape_pipelining : 1 replica, 2 chunks, W nodes, 1 V-vertex
+#   forward_backward_chimera_pipelining: 2 replicas, 2 chunks, no W, no V-vertex
+#   this                               : 2 replicas, 4 chunks, no W, 2 V-vertices
+#
+#   Neither of those two is modified: their measurements stay reproducible.
+#
+# THE FOUR DIFFERENCES FROM chimera, all of which come from "2 chunks -> 4"
+#
+#   (1) EIGHT direction-split PGs, not four. wire_pred() gives the wire direction
+#       per (chunk, fwd):  c0-F and c3-F run r->r+1 ; c1-F and c2-F run r->r-1 ;
+#       backward reverses each. So four independent chains share each wire, and on
+#       a single communicator an irecv posted for one chain can match another
+#       chain's isend. One PG per (chunk, fwd) keeps them separate.
+#
+#   (2) TWO V-vertex local handoffs, on DIFFERENT ranks.
+#           rank p-1 : down c0 (stage p-1) -> down c1 (stage p)
+#           rank 0   : up   c2 (stage p-1) -> up   c3 (stage p)
+#       The ZB-V executor hard-codes `is_last and chunk == 0/1`; that cannot
+#       express "on rank 0 for one replica and on rank p-1 for the other", so the
+#       test is written against the GLOBAL STAGE instead:
+#           stage == p-1  -> its F output and its B input are local
+#           stage == p    -> its F input and its B output are local
+#       Those are the same two conditions the dry-run in
+#       verify_bitpipe_passes.py replays, so the code and the check agree by
+#       construction.
+#
+#   (3) EMBEDDING AND LOSS ARE ON THE SAME RANK, per replica. Both ends of a V
+#       land on one device:
+#           rank 0   : down embedding (c0, stage 0) + down loss (c1, stage 2p-1)
+#           rank p-1 : up   embedding (c2, stage 0) + up   loss (c3, stage 2p-1)
+#       Consequence for the data feed: rank 0 asks the router for the DOWN
+#       replica's M/2 ids only (it needs tokens for c0 and labels for c1, same
+#       ids), so router.drain() must consume the OTHER M/2 to keep the stream
+#       aligned with rank p-1. In chimera drain() was a documented no-op; here it
+#       is load-bearing. If it is skipped, the two ranks' streams drift by M/2 per
+#       iteration and the loss is silently computed against the wrong tokens.
+#
+#   (4) EAGER SYNC IS PER CHUNK. Each chunk's replica reduction is issued the
+#       moment that chunk's last backward lands, so up to N_CHUNKS-1 overlap the
+#       tail. bitpipe_replica.preflight_check() must run BEFORE the first backward
+#       (NCCL needs a matching issue order across the pair, and the completion
+#       order is not the ascending-stage order).
+#
+# LOGGED LOSS: two loss heads (rank 0 down, rank p-1 up), each holding M/2
+# microbatches. training_step divides by the actual number of entries, so the
+# printed value is a correct average over M/2 -- noisier, not wrong. Same as
+# chimera; _is_loss_rank() points print_rank_last at rank 0.
+
+
+# Cached {(chunk, fwd): pg} for BitPipe. Eight independent chains; see wire_pred.
+_BITPIPE_DIR_GROUPS = None
+
+
+def _bitpipe_dir_groups(p2p_communicator, config):
+    """One NCCL communicator per (chunk, direction) chain -- eight of them.
+
+    Same rationale as _zbv_dir_groups, one level up: with 4 chunks, four chains
+    share the r -> r+1 wire (c0-F, c3-F, c1-B, c2-B) and four share r -> r-1.
+    Sharing a communicator would let them cross-match AND serialise on that PG's
+    internal NCCL stream.
+
+    Deliberately a separate cache from _ZBV_DIR_GROUPS: a run is one policy, and
+    sharing the global would hand ZB-V's 4-group dict to BitPipe (KeyError on
+    chunk 2) or vice versa.
+    """
+    global _BITPIPE_DIR_GROUPS
+    if _BITPIPE_DIR_GROUPS is not None:
+        return _BITPIPE_DIR_GROUPS
+
+    from megatron.core.pipeline_parallel.bitpipe_schedule import (
+        N_CHUNKS, wire_pred)
+
+    pp_group = p2p_communicator.pp_group
+    ranks = torch.distributed.get_process_group_ranks(pp_group)
+    groups = {}
+    # new_group() is collective over the default group: same order on every rank.
+    for chunk in range(N_CHUNKS):
+        for fwd in (True, False):
+            groups[(chunk, fwd)] = torch.distributed.new_group(ranks)
+
+    dev = torch.cuda.current_device()
+    dt = config.pipeline_dtype
+    is_first = p2p_communicator.is_pp_first_stage
+    is_last = p2p_communicator.is_pp_last_stage
+    prev_rank = p2p_communicator.prev_rank
+    next_rank = p2p_communicator.next_rank
+
+    def _warm(pg, pred):
+        # NCCL connects a peer pair lazily inside ncclGroupEnd(), and that connect
+        # blocks until the peer posts the matching op. Warm each pg in the exact
+        # direction it will be used or the first real op wedges there.
+        ops = []
+        if pred:
+            if not is_first:
+                ops.append(_dist.P2POp(_dist.irecv,
+                                       torch.zeros(1, dtype=dt, device=dev), prev_rank, pg))
+            if not is_last:
+                ops.append(_dist.P2POp(_dist.isend,
+                                       torch.zeros(1, dtype=dt, device=dev), next_rank, pg))
+        else:
+            if not is_last:
+                ops.append(_dist.P2POp(_dist.irecv,
+                                       torch.zeros(1, dtype=dt, device=dev), next_rank, pg))
+            if not is_first:
+                ops.append(_dist.P2POp(_dist.isend,
+                                       torch.zeros(1, dtype=dt, device=dev), prev_rank, pg))
+        if ops:
+            for r in _dist.batch_isend_irecv(ops):
+                r.wait()
+        torch.cuda.synchronize()
+
+    for (chunk, fwd), pg in groups.items():
+        _warm(pg, wire_pred(chunk, fwd))
+
+    if os.environ.get('BITPIPE_DEBUG') == '1':
+        _r = torch.distributed.get_rank()
+        for (chunk, fwd), pg in groups.items():
+            print(f"[PG rank{_r}] key=(c{chunk},fwd={fwd}) "
+                  f"pred={wire_pred(chunk, fwd)} name={pg.group_name}", flush=True)
+
+    _BITPIPE_DIR_GROUPS = groups
+    return _BITPIPE_DIR_GROUPS
+
+
+class _BitPipeBatchRouter:
+    """Serves the underlying data stream by GLOBAL microbatch id.
+
+    Identical to _ChimeraBatchRouter; duplicated so chimera's file is untouched.
+
+    Why global-id addressing is still required even though a replica's embedding
+    and loss live on the SAME rank: that rank visits its two data-consuming
+    chunks interleaved (c0 for mb a, c0 for mb b, then c1 for mb a, c1 for mb b),
+    and each mb must yield the SAME item to both. A plain iterator would hand c1
+    items c0 already consumed.
+
+    drain() is load-bearing here (unlike in chimera): rank 0 only ever asks for
+    the down replica's M/2 ids, so the remaining M/2 must be consumed to keep
+    this rank's stream aligned with rank p-1's.
+    """
+
+    def __init__(self, base_iterator, num_microbatches, expect_ids=None,
+                 expect_times=0):
+        # None on ranks that hold neither an embedding nor a loss head: megatron
+        # does not build a data iterator for them, and pretrain_gpt's get_batch
+        # returns early before touching it. The router must tolerate that.
+        self._base = base_iterator
+        self._M = num_microbatches
+        self._cache = {}
+        self._cursor = 0
+        self._want = None
+        # AUDIT. A duplicated or skipped microbatch is the one wrong-data failure
+        # mode that survives every other check: the gradient still has the right
+        # magnitude (so grad norm matches) and the right number of terms (so no
+        # count assertion fires), it is just summed over the wrong multiset. It
+        # shows up as cos ~ 0.99 and rel ~ 1/M against a reference schedule --
+        # far too large for fp32 reassociation, far too small to look broken.
+        self._expect_ids = set(expect_ids) if expect_ids is not None else None
+        self._expect_times = expect_times
+        self._served = {}
+
+    def select(self, mb):
+        assert 0 <= mb < self._M, f"microbatch {mb} out of range [0,{self._M})"
+        self._want = mb
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        assert self._base is not None, (
+            "bitpipe: this rank has no data iterator, but forward_step asked for "
+            "a batch. The first/last-stage gate is wrong -- a middle rank is "
+            "being treated as a loss or embedding stage."
+        )
+        assert self._want is not None, (
+            "bitpipe: data requested without select(); the executor must call "
+            "router.select(mb) before every forward_step"
+        )
+        mb = self._want
+        self._want = None
+        while self._cursor <= mb:
+            self._cache[self._cursor] = next(self._base)
+            self._cursor += 1
+        self._served[mb] = self._served.get(mb, 0) + 1
+        return self._cache[mb]
+
+    def audit(self):
+        """Every expected id served, each exactly expect_times, nothing else."""
+        if self._expect_ids is None:
+            return
+        got = set(self._served)
+        counts = sorted(set(self._served.values()))
+        assert got == self._expect_ids and counts in ([], [self._expect_times]), (
+            f"bitpipe router audit failed.\n"
+            f"  expected ids {sorted(self._expect_ids)}, each served "
+            f"{self._expect_times}x (one per data-consuming chunk)\n"
+            f"  actually served {dict(sorted(self._served.items()))}\n"
+            f"  missing={sorted(self._expect_ids - got)} "
+            f"extra={sorted(got - self._expect_ids)}\n"
+            f"A duplicated or skipped id keeps the gradient's magnitude and term "
+            f"count correct while summing the wrong multiset -- it looks like "
+            f"cos~0.99 / rel~1/M against a reference schedule, not like a crash."
+        )
+
+    def drain(self):
+        """Consume any microbatches this rank never asked for."""
+        self.audit()
+        if self._base is None:
+            return
+        while self._cursor < self._M:
+            next(self._base)
+            self._cursor += 1
+        self._cache.clear()
+        self._want = None
+
+
+def forward_backward_bitpipe_pipelining(
+    *,
+    forward_step_func,
+    data_iterator,
+    model,
+    num_microbatches: int,
+    seq_length: int,
+    micro_batch_size: int,
+    decoder_seq_length=None,
+    forward_only: bool = False,
+    collect_non_loss_data: bool = False,
+    first_val_step=None,
+    adjust_tensor_shapes_fn=None,
+    p2p_communicator=None,
+    pg_collection=None,
+    force_all_reduce=False,
+):
+    """BitPipe executor (PP even >= 4, VP == 4, two model replicas in a V)."""
+    from megatron.core.pipeline_parallel.bitpipe_schedule import (
+        N_CHUNKS, bitpipe_microbatch_split, build_bitpipe_schedule, replica_of,
+        stage_of)
+    from megatron.core.pipeline_parallel.bitpipe_replica import (
+        eager_sync_enabled, preflight_check, start_eager_sync_chunk)
+
+    assert isinstance(model, list) and len(model) == N_CHUNKS, (
+        f"BitPipe expects exactly {N_CHUNKS} model chunks (VP=4), got "
+        f"{len(model) if isinstance(model, list) else type(model)}")
+    assert isinstance(data_iterator, list) and len(data_iterator) == N_CHUNKS, (
+        f"BitPipe expects {N_CHUNKS} data iterators")
+
+    config = get_model_config(model[0])
+
+    # ---- setup (same shape as the other comm-node-driven executors) ----
+    if p2p_communicator is None and pg_collection is None:
+        p2p_communicator = P2PCommunicator(
+            pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
+        )
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        cp_group = parallel_state.get_context_parallel_group()
+        cp_size = cp_group.size()
+        pg_collection = ProcessGroupCollection()
+        pg_collection.tp = tp_group
+        pg_collection.pp = parallel_state.get_pipeline_model_parallel_group()
+        pg_collection.embd = parallel_state.get_embedding_group(
+            check_initialized=False)
+        pg_collection.pos_embd = parallel_state.get_position_embedding_group(
+            check_initialized=False)
+        pg_collection.cp = cp_group
+        pg_collection.dp_cp = parallel_state.get_data_parallel_group(
+            with_context_parallel=True, partial_data_parallel=False
+        )
+    else:
+        tp_group = pg_collection.tp
+        cp_group = pg_collection.cp
+        cp_size = cp_group.size()
+
+    if config.finalize_model_grads_func is not None and not forward_only:
+        embedding_module = clear_embedding_activation_buffer(
+            config, model, p2p_communicator.is_pp_last_stage
+        )
+
+    if config.timers is not None:
+        config.timers('forward-backward',
+                      log_level=1).start(barrier=config.barrier_with_L1_time)
+
+    no_sync_func = config.no_sync_func
+    if isinstance(no_sync_func, list):
+        def multi_no_sync():
+            stack = contextlib.ExitStack()
+            for f in config.no_sync_func:
+                stack.enter_context(f())
+            return stack
+        no_sync_func = multi_no_sync
+    if no_sync_func is None:
+        no_sync_func = contextlib.nullcontext
+    no_sync_context = None
+
+    def disable_grad_sync():
+        nonlocal no_sync_context
+        if no_sync_context is None:
+            no_sync_context = no_sync_func()
+            no_sync_context.__enter__()
+
+    def enable_grad_sync():
+        nonlocal no_sync_context
+        if no_sync_context is not None:
+            no_sync_context.__exit__(None, None, None)
+            no_sync_context = None
+
+    disable_grad_sync()
+
+    tensor_shape = (seq_length // cp_size,
+                    micro_batch_size, config.hidden_size)
+    if config.sequence_parallel:
+        tensor_shape = (tensor_shape[0] // tp_group.size(),
+                        tensor_shape[1], tensor_shape[2])
+
+    pp_size = p2p_communicator.total_stages
+    rank = p2p_communicator.current_stage
+    nodes = build_bitpipe_schedule(pp_size, num_microbatches)[rank]
+
+    import sys as _sys
+    _dbg = os.environ.get('BITPIPE_DEBUG') == '1'
+
+    def _log(msg):
+        if _dbg:
+            print(f"[BITPIPE rank{rank}] {msg}", file=_sys.stderr, flush=True)
+
+    # ---- position predicates, ALL derived from the global stage id ----
+    # This is the only place the four roles are decided, and stage_of() is the
+    # single source of truth shared with the patches and the verifiers.
+    def gstage(c):
+        return stage_of(pp_size, rank, c)
+
+    def vp_first(c):
+        """Holds its replica's stage 0 -> owns the embedding, receives no input."""
+        return gstage(c) == 0
+
+    def vp_last(c):
+        """Holds its replica's stage 2p-1 -> owns the loss head, sends no output."""
+        return gstage(c) == 2 * pp_size - 1
+
+    def at_vertex_in(c):
+        """Stage p-1: F output goes to the local buffer, B input comes from it."""
+        return gstage(c) == pp_size - 1
+
+    def at_vertex_out(c):
+        """Stage p: F input comes from the local buffer, B output goes to it."""
+        return gstage(c) == pp_size
+
+    _log(f"start: pp={pp_size} M={num_microbatches} nodes={len(nodes)} "
+         f"stages={[gstage(c) for c in range(N_CHUNKS)]}")
+
+    # ---- microbatch router: one per rank, shared by all four chunks ----
+    # At most one replica has data roles on any given rank (both ends of that
+    # replica's V), so a single router indexed by global mb id suffices.
+    #
+    # DO NOT use data_iterator[0]. megatron builds ONE iterator per chunk and
+    # leaves it None for chunks with no data role, and BitPipe's data-carrying
+    # chunks are not always the low indices:
+    #     rank 0    -> c0 (stage 0, embedding) + c1 (stage 2p-1, loss)
+    #     rank p-1  -> c2 (stage 0, embedding) + c3 (stage 2p-1, loss)
+    #     middle    -> none
+    # So on rank p-1 data_iterator[0] is None. chimera got away with index 0
+    # because both of ITS data ranks happened to carry the role on chunk0
+    # (replica0's embedding on rank 0, replica0's loss on rank d-1) -- a
+    # coincidence of the mirror layout that the V layout does not reproduce.
+    _want_data = [c for c in range(N_CHUNKS) if vp_first(c) or vp_last(c)]
+    _has_data = [c for c in range(N_CHUNKS) if data_iterator[c] is not None]
+    assert set(_want_data) <= set(_has_data), (
+        f"bitpipe rank{rank}: chunks {_want_data} carry a data role "
+        f"(stages {[gstage(c) for c in _want_data]}; 0 = embedding, "
+        f"{2 * pp_size - 1} = loss) but megatron built iterators only for "
+        f"{_has_data}. The dataset gate in pretrain_gpt "
+        f"(is_dataset_built_on_rank / is_first_or_last_pipeline_stage) is not "
+        f"resolving BitPipe's per-chunk roles -- check that it passes "
+        f"ignore_virtual=False with vp_stage."
+    )
+    # All of this rank's iterators are over the SAME stream at the same consumed
+    # offset, so any one of them will do; take the first data-carrying chunk so
+    # the choice is derived from the layout rather than assumed.
+    _base_it = data_iterator[_want_data[0]] if _want_data else None
+    # Which global ids this rank must see, and how many times. Every data chunk
+    # on a rank belongs to the SAME replica (both ends of that replica's V), so
+    # they all want that replica's id set, once each.
+    if _want_data:
+        _down_mb, _up_mb = bitpipe_microbatch_split(pp_size, num_microbatches)
+        _rep = replica_of(_want_data[0])
+        assert all(replica_of(c) == _rep for c in _want_data), (
+            f"bitpipe rank{rank}: data chunks {_want_data} span both replicas; "
+            f"one router cannot serve two disjoint id sets")
+        _expect = _down_mb if _rep == 0 else _up_mb
+    else:
+        _expect = None
+    router = _BitPipeBatchRouter(_base_it, num_microbatches, expect_ids=_expect,
+                                 expect_times=len(_want_data))
+    chunk_iters = [router] * N_CHUNKS
+    _log(f"router base = data_iterator[{_want_data[0] if _want_data else None}] "
+         f"(data chunks {_want_data}, built {_has_data}, "
+         f"expect ids {_expect} x{len(_want_data)})")
+
+    # ---- buffers ----
+    input_tensors = [[] for _ in range(N_CHUNKS)]
+    output_tensors = [[] for _ in range(N_CHUNKS)]
+    recv_fwd_q = [[] for _ in range(N_CHUNKS)]
+    recv_bwd_q = [[] for _ in range(N_CHUNKS)]
+    send_fwd_q = [[] for _ in range(N_CHUNKS)]
+    send_bwd_q = [[] for _ in range(N_CHUNKS)]
+    # V-vertex handoffs, one per REPLICA (down on rank p-1, up on rank 0).
+    # Indexed by replica, not by chunk: the producing and consuming chunks differ.
+    local_fwd = [[], []]
+    local_bwd = [[], []]
+    forward_data_store = []
+    total_num_tokens = torch.zeros([], dtype=torch.int, device="cuda")
+
+    # ---- eight direction-split PGs ----
+    pgs = _bitpipe_dir_groups(p2p_communicator, config)
+    prev_rank = p2p_communicator.prev_rank
+    next_rank = p2p_communicator.next_rank
+    dev = torch.cuda.current_device()
+    sends = []
+
+    def _to_next(node):
+        return str(node.comm_direction).endswith('NEXT')
+
+    def _prune_sends():
+        sends[:] = [(h, t) for h, t in sends if not h.is_completed()]
+
+    def do_recv(node, fwd):
+        chunk = node.chunk
+        src = next_rank if _to_next(node) else prev_rank
+        pg = pgs[(chunk, fwd)]
+        t = torch.empty(tensor_shape, requires_grad=True, device=dev,
+                        dtype=config.pipeline_dtype)
+        h = _dist.batch_isend_irecv([_dist.P2POp(_dist.irecv, t, src, pg)])[0]
+        h.wait()
+        (recv_fwd_q if fwd else recv_bwd_q)[chunk].append([t])
+
+    def do_send(node, fwd):
+        chunk = node.chunk
+        q = (send_fwd_q if fwd else send_bwd_q)[chunk]
+        t = q.pop(0)
+        x = t[0] if isinstance(t, list) else t
+        dst = next_rank if _to_next(node) else prev_rank
+        pg = pgs[(chunk, fwd)]
+        s = x if x.dtype == config.pipeline_dtype else x.to(
+            config.pipeline_dtype)
+        h = _dist.batch_isend_irecv([_dist.P2POp(_dist.isend, s, dst, pg)])[0]
+        sends.append((h, s))
+        # `_base is None` guard: an autocast fp32 output re-viewed by .to() would
+        # trip deallocate_output_tensor's `assert out._base is None`.
+        if fwd and x._base is None:
+            deallocate_output_tensor(x, config.deallocate_pipeline_outputs)
+
+    f_count = [0] * N_CHUNKS
+    b_count = [0] * N_CHUNKS
+    mb_per_replica = num_microbatches // 2      # each chunk sees this many F and B
+    _eager = eager_sync_enabled() and not forward_only
+
+    # Pre-flight BEFORE any compute: NCCL needs the pair to agree on the order in
+    # which the per-chunk reductions are issued, and with 4 chunks that order is
+    # not the ascending-stage order, so it is checked rather than argued.
+    if _eager:
+        preflight_check(num_microbatches)
+
+    def do_forward(node):
+        chunk, mb = node.chunk, node.microbatch
+        rep = replica_of(chunk)
+        if vp_first(chunk):
+            input_tensor = None
+        elif at_vertex_out(chunk):
+            input_tensor = local_fwd[rep].pop(0)          # V-vertex local
+        else:
+            input_tensor = recv_fwd_q[chunk].pop(0)
+
+        router.select(mb)          # global-mb-id addressing; see the router
+        output_tensor, num_tokens = forward_step(
+            forward_step_func,
+            chunk_iters[chunk],
+            model[chunk],
+            num_microbatches,
+            input_tensor,
+            forward_data_store,
+            config,
+            cp_group_size=cp_size,
+            collect_non_loss_data=collect_non_loss_data,
+            checkpoint_activations_microbatch=None,
+            is_first_microbatch=check_first_val_step(
+                first_val_step, forward_only, f_count[chunk] == 0
+            ),
+            current_microbatch=mb,
+            vp_stage=chunk,
+            is_last_stage=vp_last(chunk),
+        )
+        f_count[chunk] += 1
+        nonlocal total_num_tokens
+        total_num_tokens += num_tokens
+
+        orig = output_tensor[0] if isinstance(
+            output_tensor, list) else output_tensor
+        if vp_last(chunk):
+            pass                                          # loss: no send
+        elif at_vertex_in(chunk):
+            # V-vertex: stage p-1 out -> stage p in, same device, no comm node.
+            # Detach so the next chunk's backward does not free this chunk's saved
+            # tensors, and cast to pipeline_dtype so the consumer does not run fp32.
+            detached = [t.detach().to(config.pipeline_dtype).requires_grad_() for t in
+                        (output_tensor if isinstance(output_tensor, list) else [output_tensor])]
+            local_fwd[rep].append(detached)
+            if orig._base is None:
+                deallocate_output_tensor(
+                    orig, config.deallocate_pipeline_outputs)
+        else:
+            # SEND_FORWARD will send
+            send_fwd_q[chunk].append(output_tensor)
+
+        if not forward_only:
+            input_tensors[chunk].append(input_tensor)
+            output_tensors[chunk].append(output_tensor)
+
+    def do_backward(node):
+        chunk, mb = node.chunk, node.microbatch
+        rep = replica_of(chunk)
+        # FIFO is exact: within a chunk both F and B run in ascending mb order.
+        # verify_bitpipe_passes.py asserts this against the generated schedule.
+        input_tensor = input_tensors[chunk].pop(0)
+        output_tensor = output_tensors[chunk].pop(0)
+
+        if vp_last(chunk):
+            output_tensor_grad = None                     # loss stage seeds itself
+        elif at_vertex_in(chunk):
+            output_tensor_grad = local_bwd[rep].pop(0)    # V-vertex local
+        else:
+            output_tensor_grad = recv_bwd_q[chunk].pop(0)
+
+        input_tensor_grad = backward_step(
+            input_tensor, output_tensor, output_tensor_grad, config)
+
+        if vp_first(chunk):
+            pass                                          # embedding: grad vanishes
+        elif at_vertex_out(chunk):
+            local_bwd[rep].append(input_tensor_grad)      # V-vertex local
+        else:
+            send_bwd_q[chunk].append(input_tensor_grad)
+
+        b_count[chunk] += 1
+        # This chunk's gradients are final: BitPipe has no W nodes, so nothing
+        # later touches this chunk's parameters.
+        if _eager and b_count[chunk] == mb_per_replica:
+            start_eager_sync_chunk(model, chunk)
+
+    # ---- main loop: follow the scheduled node order verbatim ----
+    for i, node in enumerate(nodes):
+        t = node.type.value
+        if _dbg:
+            print(f"[NODE rank{rank}] {i}/{len(nodes)} {t} c{node.chunk} "
+                  f"s{gstage(node.chunk)} mb{node.microbatch}",
+                  file=_sys.stderr, flush=True)
+        if t == 'F':
+            do_forward(node)
+        elif t == 'RECV_FORWARD':
+            do_recv(node, fwd=True)
+        elif t == 'SEND_FORWARD':
+            do_send(node, fwd=True)
+        elif t == 'B':
+            if not forward_only:
+                do_backward(node)
+        elif t == 'RECV_BACKWARD':
+            if not forward_only:
+                do_recv(node, fwd=False)
+        elif t == 'SEND_BACKWARD':
+            if not forward_only:
+                do_send(node, fwd=False)
+        elif t == 'W':
+            raise AssertionError("BitPipe schedule must not contain W nodes")
+        else:
+            raise AssertionError(
+                f"unexpected node type {t!r} in BitPipe schedule")
+        _prune_sends()
+
+    for h, _t in sends:
+        h.wait()
+    sends.clear()
+    router.drain()          # load-bearing here: see the router's docstring
+
+    for c in range(N_CHUNKS):
+        assert not recv_fwd_q[c] and not recv_bwd_q[c] \
+            and not send_fwd_q[c] and not send_bwd_q[c], (
+            f"unconsumed comm queue rank{rank} c{c} (stage {gstage(c)}): "
+            f"rf={len(recv_fwd_q[c])} rb={len(recv_bwd_q[c])} "
+            f"sf={len(send_fwd_q[c])} sb={len(send_bwd_q[c])}")
+        if not forward_only:
+            assert not input_tensors[c] and not output_tensors[c], (
+                f"unconsumed activations rank{rank} c{c}: "
+                f"in={len(input_tensors[c])} out={len(output_tensors[c])}")
+    for rep in (0, 1):
+        assert not local_fwd[rep] and not local_bwd[rep], (
+            f"unconsumed V-vertex handoff rank{rank} replica{rep}: "
+            f"fwd={len(local_fwd[rep])} bwd={len(local_bwd[rep])}")
+
+    if not forward_only:
+        enable_grad_sync()
+        if config.grad_sync_func is not None:
+            if isinstance(config.grad_sync_func, list):
+                for chunk in range(N_CHUNKS):
+                    config.grad_sync_func[chunk](model[chunk].parameters())
+            else:
+                for chunk in range(N_CHUNKS):
+                    config.grad_sync_func(model[chunk].parameters())
+
+    if config.finalize_model_grads_func is not None and not forward_only:
+        finish_embedding_wgrad_compute(
+            config, embedding_module, p2p_communicator.is_pp_last_stage, tp_group
+        )
+        # NOTE: config.finalize_model_grads_func is wrapped in training.py to run
+        # bitpipe_replica.allreduce_stage_replica_grads() first. Without that
+        # wrapper each replica keeps only its own half of the batch gradient.
+        config.finalize_model_grads_func(
+            model,
+            total_num_tokens if config.calculate_per_token_loss else None,
+            pg_collection=pg_collection,
+            force_all_reduce=force_all_reduce,
+        )
+
+    if config.timers is not None:
+        config.timers('forward-backward').stop()
+
+    return forward_data_store
+
+# ============================================================================
+# DualPipeV executor.
+#
+# PROVENANCE. DualPipeV has no paper. It is Sea AI Lab's "cut-in-half" reduction
+# of DeepSeek-V3's DualPipe, credited in the deepseek-ai/DualPipe README, and the
+# reference implementation (dualpipe/dualpipev.py) is its only definition. The
+# schedule lives in dualpipev_schedule.py; see the PROVENANCE block there for
+# what that costs us in verification and how it is compensated.
+#
+# WHY A COPY OF forward_backward_vshape_pipelining AND NOT A `variant` OF IT.
+# The layouts are identical, so a shared function would need one extra branch --
+# tempting, and wrong. zb_v / v_min / v_half have 120 measured cells each that
+# must stay byte-reproducible; a shared executor puts all of them behind every
+# future DualPipeV edit. Copying costs ~400 duplicated lines and buys the
+# guarantee that a DualPipeV bug cannot regress three shipped policies.
+#
+# THE COMPLETE DIFF FROM THE ORIGINAL (nothing else was touched):
+#   1. function name
+#   2. `zbv_mem_setup` parameter dropped (DualPipeV has no variants)
+#   3. docstring / the len(model)==2 assert message
+#   4. nodes <- build_dualpipev_schedule, plus an M >= 2*PP guard at the entry
+#   5. DUALPIPEV_DEBUG / DUALPIPEV_FUSE_BW instead of ZBV_DEBUG
+#   6. a 'BW' branch in the node switch
+#   7. do_backward(node, split=True) -- split=False routes to backward_step
+#
+# NOT DIFFERENT, deliberately: the four direction-split PGs (_zbv_dir_groups,
+# shared cache included), vp_first / vp_last, both V-vertex local buffers, the
+# per-chunk WeightGradStore usage, comm placement, and the RECV/SEND queue
+# discipline. If any of those needed to change, the claim that DualPipeV reuses
+# the ZB-V layout would be false and the seven model-placement switches would
+# need revisiting too.
+#
+# UNVERIFIED ON HARDWARE. Written from the schedule and the original executor;
+# no run yet. The first smoke test must check, in this order: (a) the M >= 2*PP
+# guard fires on an M=4 cell, (b) validate_communication passes inside
+# run_schedule_passes, (c) one iteration completes without a hang -- the ZB-H2
+# deadlock was an NCCL eager-buffer effect no static check models, and DualPipeV
+# has a comm pattern no policy here has run before, and (d) wgrad vs ZB-V at
+# --rtol 0.
+# ============================================================================
+
+
+# ============================================================================
+# DualPipeV executor.
+#
+# PROVENANCE. DualPipeV has no paper. It is Sea AI Lab's "cut-in-half" reduction
+# of DeepSeek-V3's DualPipe, credited in the deepseek-ai/DualPipe README, and the
+# reference implementation (dualpipe/dualpipev.py) is its only definition. The
+# schedule lives in dualpipev_schedule.py; see the PROVENANCE block there for
+# what that costs us in verification and how it is compensated.
+#
+# WHY A COPY OF forward_backward_vshape_pipelining AND NOT A `variant` OF IT.
+# The layouts are identical, so a shared function would need one extra branch --
+# tempting, and wrong. zb_v / v_min / v_half have 120 measured cells each that
+# must stay byte-reproducible; a shared executor puts all of them behind every
+# future DualPipeV edit. Copying costs ~400 duplicated lines and buys the
+# guarantee that a DualPipeV bug cannot regress three shipped policies.
+#
+# THE COMPLETE DIFF FROM THE ORIGINAL (nothing else was touched):
+#   1. function name
+#   2. `zbv_mem_setup` parameter dropped (DualPipeV has no variants)
+#   3. docstring / the len(model)==2 assert message
+#   4. nodes <- build_dualpipev_schedule (local import, chimera-style),
+#      plus an M >= 2*PP guard at the entry
+#   5. DUALPIPEV_DEBUG / DUALPIPEV_FUSE_BW instead of ZBV_DEBUG
+#   6. a 'BW' branch in the node switch
+#   7. do_backward(node, split=True) -- split=False routes to backward_step
+#
+# NOT DIFFERENT, deliberately: the four direction-split PGs (_zbv_dir_groups,
+# shared cache included), vp_first / vp_last, both V-vertex local buffers, the
+# per-chunk WeightGradStore usage, comm placement, and the RECV/SEND queue
+# discipline. If any of those needed to change, the claim that DualPipeV reuses
+# the ZB-V layout would be false and the seven model-placement switches would
+# need revisiting too.
+#
+# UNVERIFIED ON HARDWARE. Written from the schedule and the original executor;
+# no run yet. The first smoke test must check, in this order: (a) the M >= 2*PP
+# guard fires on an M=4 cell, (b) validate_communication passes inside
+# run_schedule_passes, (c) one iteration completes without a hang -- the ZB-H2
+# deadlock was an NCCL eager-buffer effect no static check models, and DualPipeV
+# has a comm pattern no policy here has run before, and (d) wgrad vs ZB-V at
+# --rtol 0.
+# ============================================================================
+
+
+def forward_backward_dualpipev_pipelining(
+    *,
+    forward_step_func,
+    data_iterator,
+    model,
+    num_microbatches: int,
+    seq_length: int,
+    micro_batch_size: int,
+    decoder_seq_length=None,
+    forward_only: bool = False,
+    collect_non_loss_data: bool = False,
+    first_val_step=None,
+    adjust_tensor_shapes_fn=None,
+    p2p_communicator=None,
+    pg_collection=None,
+    force_all_reduce=False,
+):
+    """DualPipeV executor (PP>1, VP=2, V-shape), comm-node-driven.
+
+    A COPY of forward_backward_vshape_pipelining, not a shared generalisation.
+    v_min / v_half / zb_v measurements must stay byte-reproducible (hard
+    constraint), so that function is not touched; only the schedule source and
+    the BW branch differ. Everything structural is identical because DualPipeV's
+    LAYOUT is identical: one replica, 2p stages in a V, chunk0 -> stage r,
+    chunk1 -> stage 2p-1-r, loss on (rank0, chunk1), V vertex on rank p-1.
+
+    Consequences of that, spelled out because each is a place a reader may expect
+    a difference and find none:
+      - _zbv_dir_groups is REUSED, cache and all. The four (chunk, fwd) keys and
+        their wire directions are the same; bitpipe needed its own 8-PG table
+        only because it has 4 chunks. Sharing the module-level cache is safe
+        because exactly one policy runs per process.
+      - vp_first / vp_last / the two local_send_*_buffer handoffs are unchanged.
+      - WeightGradStore is used per chunk exactly as before.
+
+    What DOES differ:
+      - nodes come from build_dualpipev_schedule (an 8-phase transcription of
+        deepseek-ai/DualPipe dualpipev.py), not from build_zbv_schedule.
+      - M >= 2*PP is required; see the assert below.
+      - a BW node may appear when DUALPIPEV_FUSE_BW=1, which the V-shape
+        schedules never emit.
+    """
+    assert isinstance(model, list) and len(model) == 2, \
+        "DualPipeV expects exactly 2 model chunks (VP=2)"
+    assert isinstance(data_iterator, list) and len(data_iterator) == 2, \
+        "expects 2 data iterators"
+
+    config = get_model_config(model[0])
+
+    # ---- setup (identical to the other zbv path) ----
+    if p2p_communicator is None and pg_collection is None:
+        p2p_communicator = P2PCommunicator(
+            pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
+        )
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        cp_group = parallel_state.get_context_parallel_group()
+        cp_size = cp_group.size()
+        embd_group = parallel_state.get_embedding_group(
+            check_initialized=False)
+        pos_emb_group = parallel_state.get_position_embedding_group(
+            check_initialized=False)
+        pp_group = parallel_state.get_pipeline_model_parallel_group()
+        pg_collection = ProcessGroupCollection()
+        pg_collection.tp = tp_group
+        pg_collection.pp = pp_group
+        pg_collection.embd = embd_group
+        pg_collection.pos_embd = pos_emb_group
+        pg_collection.cp = cp_group
+        pg_collection.dp_cp = parallel_state.get_data_parallel_group(
+            with_context_parallel=True, partial_data_parallel=False
+        )
+    else:
+        assert hasattr(p2p_communicator, 'config')
+        assert hasattr(pg_collection, 'tp')
+        assert hasattr(pg_collection, 'cp')
+        tp_group = pg_collection.tp
+        cp_group = pg_collection.cp
+        cp_size = cp_group.size()
+
+    if config.finalize_model_grads_func is not None and not forward_only:
+        embedding_module = clear_embedding_activation_buffer(
+            config, model, p2p_communicator.is_pp_last_stage
+        )
+
+    if config.timers is not None:
+        config.timers('forward-backward',
+                      log_level=1).start(barrier=config.barrier_with_L1_time)
+
+    no_sync_func = config.no_sync_func
+    if isinstance(no_sync_func, list):
+        def multi_no_sync():
+            stack = contextlib.ExitStack()
+            for f in config.no_sync_func:
+                stack.enter_context(f())
+            return stack
+        no_sync_func = multi_no_sync
+    if no_sync_func is None:
+        no_sync_func = contextlib.nullcontext
+    no_sync_context = None
+
+    def disable_grad_sync():
+        nonlocal no_sync_context
+        if no_sync_context is None:
+            no_sync_context = no_sync_func()
+            no_sync_context.__enter__()
+
+    def enable_grad_sync():
+        nonlocal no_sync_context
+        if no_sync_context is not None:
+            no_sync_context.__exit__(None, None, None)
+            no_sync_context = None
+
+    disable_grad_sync()
+
+    tensor_shape = (seq_length // cp_size,
+                    micro_batch_size, config.hidden_size)
+    if config.sequence_parallel:
+        tensor_shape = (
+            tensor_shape[0] // tp_group.size(), tensor_shape[1], tensor_shape[2])
+
+    pp_size = p2p_communicator.total_stages
+    rank = p2p_communicator.current_stage
+    # The generator asserts this too, but failing HERE names the sweep-level
+    # cause instead of surfacing as a step_4 < 1 assert from inside a cached
+    # schedule build. M=4 at PP=4 is a legal cell for every other policy.
+    # Local import, matching the chimera / bitpipe executors rather than the
+    # top-level `from ...zbv_schedule import build_zbv_schedule`. Two reasons:
+    # it keeps the patch surface to this one appended block (no edit to
+    # schedules.py's header), and dualpipev_schedule imports megatron lazily so a
+    # top-level import here would be the only thing forcing it to resolve at
+    # module load.
+    from megatron.core.pipeline_parallel.dualpipev_schedule import (
+        build_dualpipev_schedule,
+    )
+
+    assert num_microbatches >= 2 * pp_size, (
+        f"DualPipeV requires M >= 2*PP (got M={num_microbatches}, PP={pp_size}). "
+        f"This is the reference's `num_chunks >= num_ranks * 2`; the DeepSeek-V3 "
+        f"report's 'divisible by 2' claim does not hold for the implementation. "
+        f"Filter these cells out in sweep_pp.cells()."
+    )
+    nodes = build_dualpipev_schedule(pp_size, num_microbatches)[rank]
+
+    import sys as _sys
+    # Separate env from ZBV_DEBUG: turning on ZB-V tracing to debug DualPipeV
+    # would silently also change nothing, and vice versa -- two policies sharing
+    # one debug switch is how a trace gets attributed to the wrong executor.
+    _dbg = os.environ.get('DUALPIPEV_DEBUG') == '1'
+    _fuse_bw = os.environ.get('DUALPIPEV_FUSE_BW', '0') == '1'
+
+    def _log(msg):
+        if _dbg:
+            print(f"[DPV rank{rank}] {msg}", file=_sys.stderr, flush=True)
+
+    _log(f"start: pp_size={pp_size} M={num_microbatches} "
+         f"nodes={len(nodes)} fuse_bw={_fuse_bw}")
+
+    # ---- buffers ----
+    input_tensors = [[], []]          # per-chunk FIFO for backward (autograd)
+    output_tensors = [[], []]
+    # V-vertex: chunk0 out -> chunk1 in (rank p-1)
+    local_send_forward_buffer = []
+    # V-vertex: chunk1 grad -> chunk0 grad (rank p-1)
+    local_send_backward_buffer = []
+    # comm queues keyed by chunk: filled by RECV_* nodes, drained by compute nodes;
+    # filled by compute nodes, drained by SEND_* nodes.
+    recv_fwd_q = [[], []]
+    recv_bwd_q = [[], []]
+    send_fwd_q = [[], []]
+    send_bwd_q = [[], []]
+    forward_data_store = []
+    total_num_tokens = torch.zeros([], dtype=torch.int, device="cuda")
+
+    WeightGradStore.reset()
+
+    is_first = p2p_communicator.is_pp_first_stage
+    is_last = p2p_communicator.is_pp_last_stage
+
+    def vp_first(chunk):
+        return chunk == 0 and is_first
+
+    def vp_last(chunk):
+        return chunk == 1 and is_first          # V-shape: loss at stage0/chunk1
+
+    # ---- direction-split PGs (4 groups, keyed (chunk, fwd)); reused as-is ----
+    pgs = _zbv_dir_groups(p2p_communicator, config)
+    prev_rank = p2p_communicator.prev_rank
+    next_rank = p2p_communicator.next_rank
+    dev = torch.cuda.current_device()
+    # [(handle, tensor)] in-flight isend
+    sends = []
+
+    def _to_next(node):
+        # comm_direction NEXT -> peer is next_rank, PREV -> prev_rank
+        return str(node.comm_direction).endswith('NEXT')
+
+    def _prune_sends():
+        sends[:] = [(h, t) for h, t in sends if not h.is_completed()]
+
+    def do_recv(node, fwd):
+        chunk = node.chunk
+        src = next_rank if _to_next(node) else prev_rank
+        pg = pgs[(chunk, fwd)]
+        t = torch.empty(tensor_shape, requires_grad=True, device=dev,
+                        dtype=config.pipeline_dtype)
+        h = _dist.batch_isend_irecv([_dist.P2POp(_dist.irecv, t, src, pg)])[0]
+        h.wait()
+        (recv_fwd_q if fwd else recv_bwd_q)[chunk].append([t])
+
+    def do_send(node, fwd):
+        chunk = node.chunk
+        q = (send_fwd_q if fwd else send_bwd_q)[chunk]
+        t = q.pop(0)
+        x = t[0] if isinstance(t, list) else t
+        dst = next_rank if _to_next(node) else prev_rank
+        pg = pgs[(chunk, fwd)]
+        s = x if x.dtype == config.pipeline_dtype else x.to(
+            config.pipeline_dtype)
+        h = _dist.batch_isend_irecv([_dist.P2POp(_dist.isend, s, dst, pg)])[0]
+        sends.append((h, s))
+        if fwd and x._base is None:
+            deallocate_output_tensor(x, config.deallocate_pipeline_outputs)
+
+    # ---- F / B / W ----
+    f_count = [0, 0]
+
+    def do_forward(node):
+        chunk, mb = node.chunk, node.microbatch
+        if _dbg:
+            m = model[chunk]
+            print(f"[MODEL rank{rank}] chunk={chunk} "
+                  f"pre_process={getattr(m,'pre_process',None)} "
+                  f"post_process={getattr(m,'post_process',None)} "
+                  f"vp_last={vp_last(chunk)} vp_first={vp_first(chunk)}",
+                  file=_sys.stderr, flush=True)
+        if vp_first(chunk):
+            input_tensor = None
+        elif is_last and chunk == 1:
+            input_tensor = local_send_forward_buffer.pop(0)   # V-vertex local
+        else:
+            input_tensor = recv_fwd_q[chunk].pop(
+                0)           # from RECV_FORWARD
+
+        if _dbg:
+            from megatron.core.utils import get_attr_wrapped_model
+            try:
+                pre = get_attr_wrapped_model(model[chunk], 'pre_process')
+                post = get_attr_wrapped_model(model[chunk], 'post_process')
+            except Exception as e:
+                pre = post = f'err:{e}'
+            print(f"[MODEL2 rank{rank}] chunk={chunk} pre={pre} post={post}",
+                  file=_sys.stderr, flush=True)
+        output_tensor, num_tokens = forward_step(
+            forward_step_func,
+            data_iterator[chunk],
+            model[chunk],
+            num_microbatches,
+            input_tensor,
+            forward_data_store,
+            config,
+            cp_group_size=cp_size,
+            collect_non_loss_data=collect_non_loss_data,
+            checkpoint_activations_microbatch=None,
+            is_first_microbatch=check_first_val_step(
+                first_val_step, forward_only, f_count[chunk] == 0
+            ),
+            current_microbatch=mb,
+            vp_stage=chunk,
+            is_last_stage=vp_last(chunk),
+        )
+        f_count[chunk] += 1
+        nonlocal total_num_tokens
+        total_num_tokens += num_tokens
+
+        orig = output_tensor[0] if isinstance(
+            output_tensor, list) else output_tensor
+        if vp_last(chunk):
+            pass                                              # loss: no send
+        elif is_last and chunk == 0:
+            # V-vertex: chunk0 out -> chunk1 in (local, no comm node). Detach so
+            # chunk1 backward doesn't free chunk0's saved tensor; cast to
+            # pipeline_dtype so rank p-1 chunk1 doesn't run fp32.
+            detached = [t.detach().to(config.pipeline_dtype).requires_grad_() for t in
+                        (output_tensor if isinstance(output_tensor, list) else [output_tensor])]
+            local_send_forward_buffer.append(detached)
+            if orig._base is None:
+                deallocate_output_tensor(
+                    orig, config.deallocate_pipeline_outputs)
+        else:
+            # SEND_FORWARD will send
+            send_fwd_q[chunk].append(output_tensor)
+
+        if not forward_only:
+            input_tensors[chunk].append(input_tensor)
+            output_tensors[chunk].append(output_tensor)
+
+    def do_backward(node, split=True):
+        """split=True: dgrad only, wgrad deferred to a W node (every V-shape
+        policy, and DualPipeV's default). split=False: one fused full backward,
+        used only for BW nodes under DUALPIPEV_FUSE_BW=1.
+
+        The two paths must NOT both touch WeightGradStore for the same node:
+        backward_step_input() enters the split_bw context and then flush()es a
+        queue entry, so calling it for a BW node would leave an unpopped entry
+        and trip WeightGradStore.assert_empty() at iteration end -- which is the
+        good outcome. The bad outcome is the reverse: backward_step() for a node
+        the schedule emitted as B, which silently computes wgrad immediately and
+        then leaves the matching W node to pop an entry belonging to a LATER
+        microbatch. Same tensor shapes, no crash, wrong gradient.
+        """
+        chunk, mb = node.chunk, node.microbatch
+        input_tensor = input_tensors[chunk].pop(0)
+        output_tensor = output_tensors[chunk].pop(0)
+
+        if vp_last(chunk):
+            output_tensor_grad = None                          # loss stage seed
+        elif is_last and chunk == 0:
+            output_tensor_grad = local_send_backward_buffer.pop(
+                0)  # V-vertex local
+        else:
+            output_tensor_grad = recv_bwd_q[chunk].pop(
+                0)      # from RECV_BACKWARD
+
+        if split:
+            input_tensor_grad = backward_step_input(
+                input_tensor, output_tensor, output_tensor_grad, config, chunk=chunk
+            )
+        else:
+            input_tensor_grad = backward_step(
+                input_tensor, output_tensor, output_tensor_grad, config
+            )
+
+        if vp_first(chunk):
+            pass                                               # rank0 chunk0: grad vanishes
+        elif is_last and chunk == 1:
+            local_send_backward_buffer.append(
+                input_tensor_grad)    # V-vertex local
+        else:
+            # SEND_BACKWARD will send
+            send_bwd_q[chunk].append(input_tensor_grad)
+
+    def do_weight(node):
+        backward_step_weight(chunk=node.chunk)
+
+    # ---- main loop: follow the scheduled node order verbatim ----
+    for i, node in enumerate(nodes):
+        if _dbg:
+            print(f"[NODE rank{rank}] i={i}/{len(nodes)} {node.type.value} "
+                  f"c{node.chunk} mb{node.microbatch}", file=_sys.stderr, flush=True)
+        t = node.type.value
+        if t == 'F':
+            do_forward(node)
+        elif t == 'RECV_FORWARD':
+            do_recv(node, fwd=True)
+        elif t == 'SEND_FORWARD':
+            do_send(node, fwd=True)
+        elif t == 'B':
+            if not forward_only:
+                do_backward(node)
+        elif t == 'RECV_BACKWARD':
+            if not forward_only:
+                do_recv(node, fwd=False)
+        elif t == 'SEND_BACKWARD':
+            if not forward_only:
+                do_send(node, fwd=False)
+        elif t == 'BW':
+            # Only reachable with DUALPIPEV_FUSE_BW=1: one fused full backward
+            # instead of B + an immediate W. Assert rather than tolerate, because
+            # a BW arriving unexpectedly means the schedule and the executor
+            # disagree about which backwards are split -- and the run would still
+            # produce a plausible loss curve.
+            assert _fuse_bw, (
+                "BW node in a DualPipeV schedule but DUALPIPEV_FUSE_BW is not "
+                "set: the schedule was built with fuse_bw=True while the "
+                "executor was not. Both read the same env var, so this means the "
+                "schedule came from a stale lru_cache entry built in an earlier "
+                "process state."
+            )
+            if not forward_only:
+                do_backward(node, split=False)
+        elif t == 'W':
+            if not forward_only:
+                do_weight(node)
+        else:
+            pass                                               # POST_VALIDATION etc: unused
+        _prune_sends()
+
+    # drain remaining sends before buffers are reused next iteration
+    for h, _t in sends:
+        h.wait()
+    sends.clear()
+    assert not local_send_forward_buffer and not local_send_backward_buffer, (
+        f"unconsumed V-vertex handoff: fwd={len(local_send_forward_buffer)} "
+        f"bwd={len(local_send_backward_buffer)}"
+    )
+    for c in (0, 1):
+        assert not recv_fwd_q[c] and not recv_bwd_q[c] and not send_fwd_q[c] and not send_bwd_q[c], (
+            f"unconsumed comm queue rank{rank} chunk{c}: "
+            f"rf={len(recv_fwd_q[c])} rb={len(recv_bwd_q[c])} "
+            f"sf={len(send_fwd_q[c])} sb={len(send_bwd_q[c])}"
+        )
+
+    if not forward_only:
+        WeightGradStore.assert_empty()
+
+    if not forward_only:
+        enable_grad_sync()
+        if config.grad_sync_func is not None:
+            if isinstance(config.grad_sync_func, list):
+                for chunk in range(2):
+                    config.grad_sync_func[chunk](model[chunk].parameters())
+            else:
+                for chunk in range(2):
+                    config.grad_sync_func(model[chunk].parameters())
+
+    if config.finalize_model_grads_func is not None and not forward_only:
+        finish_embedding_wgrad_compute(
+            config, embedding_module, p2p_communicator.is_pp_last_stage, tp_group
+        )
+        config.finalize_model_grads_func(
+            model,
+            total_num_tokens if config.calculate_per_token_loss else None,
+            pg_collection=pg_collection,
+            force_all_reduce=force_all_reduce,
+        )
+
+    if config.timers is not None:
+        config.timers('forward-backward').stop()
+
+    return forward_data_store
+
+
+# Cached {(chunk, fwd): pg} for Hanayo. 4W independent chains; see wire_pred.
+_HANAYO_DIR_GROUPS = None
+
+
+# ============================================================================
+# Hanayo executor + its direction-split process groups.
+#
+# Liu, Cheng, Zhou, You. *Hanayo: Harnessing Wave-like Pipeline Parallelism for
+# Enhanced Large Model Training Efficiency.* SC '23.
+#
+# PROVENANCE. Hanayo has no closed form in the paper and no public reference
+# implementation. The schedule in hanayo_schedule.py was DERIVED from Chimera via
+# the block swap the paper documents (Fig 5) and then verified character for
+# character against every schedule figure in the paper -- Fig 3(d), Fig 6(a),
+# and both panels of Fig 6(b): 20 device rows over four (P, W, M) settings. See
+# hanayo_fig3d_fixture.md.
+#
+# WHY A COPY OF forward_backward_vshape_pipelining. W is a SWEPT axis, so
+# vp_size = 2W is variable, and every V branch in the tree asserts vp_size == 2.
+# Generalising them would delete that assert from under zb_v / v_min / v_half /
+# dualpipev, which have measured cells that must stay byte-reproducible. Copying
+# costs ~400 duplicated lines and buys the guarantee that a Hanayo bug cannot
+# regress four shipped policies.
+#
+# THE COMPLETE DIFF FROM THE PARENT (nothing else was touched):
+#   1  function name
+#   2  zbv_mem_setup parameter dropped
+#   3  docstring, chunk-count asserts, local imports from hanayo_schedule
+#   4  nodes <- build_hanayo_schedule(pp_size, W, M)
+#   5  HANAYO_DEBUG instead of ZBV_DEBUG
+#   6  all per-chunk buffers sized 2W; roles and V vertices derived from the
+#      GLOBAL stage; local handoff buffers keyed by producing chunk; 4W PGs
+#   7  forward input:  vertex_before(chunk)  instead of  is_last and chunk == 1
+#   8  forward output: vertex_after(chunk)   instead of  is_last and chunk == 0
+#   9  backward grad-in:  vertex_after(chunk)
+#  10  B is a FULL backward_step, not backward_step_input
+#  11  backward grad-out: vertex_before(chunk)
+#  12  do_weight removed
+#  13  a W node is now an AssertionError, not a dispatch target
+#  14  vertex-leak assert reports per-chunk counts
+#  15  comm-queue drain loops over 2W chunks, not 2
+#  16  WeightGradStore.assert_empty kept, reframed as a no-split guard
+#  17  grad_sync_func loops over 2W chunks, not 2
+#
+# NOT DIFFERENT, deliberately: comm placement (the shared ZB passes), the
+# RECV/SEND queue discipline, vp_first / vp_last semantics, and the ASAP timing
+# model. Those are what make the cross-policy comparison fair.
+#
+# UNVERIFIED ON HARDWARE. The first smoke test must check, in order:
+#   (a) the vertex_after / local_hops cross-check assert does not fire at W=1
+#       (where it degenerates to the parent's single vertex) NOR at W=3;
+#   (b) validate_communication passes inside run_schedule_passes for 4W PGs --
+#       BitPipe's 8-PG table is the precedent, and a cross-matched irecv there is
+#       silent, not fatal;
+#   (c) one iteration completes without a hang at a payload above NCCL_BUFFSIZE;
+#   (d) wgrad vs zb_v at --rtol 0 for W=1 (same layout, single replica, so
+#       bit-identical is the expectation), then W=3 against the same reference.
+# ============================================================================
+
+
+def _hanayo_dir_groups(p2p_communicator, config, W):
+    """One NCCL communicator per (chunk, direction) chain: 4W of them.
+
+    wire_pred(chunk, fwd) is (chunk % 2 == 0) == fwd -- even chunks descend a
+    wave, odd chunks ascend it -- so chunk c's forward shares a wire with chunk
+    c+1's backward. On one communicator those cross-match AND serialise on the
+    PG's internal NCCL stream.
+
+    Its OWN cache, not _ZBV_DIR_GROUPS. Sharing that one would hand a four-entry
+    dict to a policy that indexes chunk 2, which is the KeyError BitPipe hit when
+    it went from 2 chunks to 4. Keyed by W as well as by nothing else, because a
+    process runs exactly one policy at one W.
+    """
+    global _HANAYO_DIR_GROUPS
+    if _HANAYO_DIR_GROUPS is not None:
+        return _HANAYO_DIR_GROUPS
+
+    from megatron.core.pipeline_parallel.hanayo_schedule import wire_pred
+
+    pp_group = p2p_communicator.pp_group
+    ranks = torch.distributed.get_process_group_ranks(pp_group)
+    groups = {}
+    # new_group() is collective over the default group: same order on every rank.
+    for chunk in range(2 * W):
+        for fwd in (True, False):
+            groups[(chunk, fwd)] = torch.distributed.new_group(ranks)
+
+    dev = torch.cuda.current_device()
+    dt = config.pipeline_dtype
+    is_first = p2p_communicator.is_pp_first_stage
+    is_last = p2p_communicator.is_pp_last_stage
+    prev_rank = p2p_communicator.prev_rank
+    next_rank = p2p_communicator.next_rank
+
+    def _warm(pg, pred):
+        # NCCL connects a peer pair lazily inside ncclGroupEnd(), and that connect
+        # blocks until the peer posts the matching op. Warm each pg in the exact
+        # direction it will be used or the first real op wedges there.
+        ops = []
+        if pred:
+            if not is_first:
+                ops.append(_dist.P2POp(_dist.irecv,
+                                       torch.zeros(1, dtype=dt, device=dev), prev_rank, pg))
+            if not is_last:
+                ops.append(_dist.P2POp(_dist.isend,
+                                       torch.zeros(1, dtype=dt, device=dev), next_rank, pg))
+        else:
+            if not is_last:
+                ops.append(_dist.P2POp(_dist.irecv,
+                                       torch.zeros(1, dtype=dt, device=dev), next_rank, pg))
+            if not is_first:
+                ops.append(_dist.P2POp(_dist.isend,
+                                       torch.zeros(1, dtype=dt, device=dev), prev_rank, pg))
+        if ops:
+            for r in _dist.batch_isend_irecv(ops):
+                r.wait()
+        torch.cuda.synchronize()
+
+    for (chunk, fwd), pg in groups.items():
+        _warm(pg, wire_pred(chunk, fwd))
+
+    import os as _os
+    if _os.environ.get('HANAYO_DEBUG') == '1':
+        _r = torch.distributed.get_rank()
+        for (chunk, fwd), pg in groups.items():
+            print(f"[PG rank{_r}] key=(c{chunk},fwd={fwd}) "
+                  f"pred={wire_pred(chunk, fwd)} name={pg.group_name}", flush=True)
+
+    _HANAYO_DIR_GROUPS = groups
+    return _HANAYO_DIR_GROUPS
+
+
+# Cached {(chunk, fwd): pg} for Hanayo. 4W independent chains; see wire_pred.
+_HANAYO_DIR_GROUPS = None
+
+
+# ============================================================================
+# Hanayo executor + its direction-split process groups.
+#
+# Liu, Cheng, Zhou, You. *Hanayo: Harnessing Wave-like Pipeline Parallelism for
+# Enhanced Large Model Training Efficiency.* SC '23.
+#
+# PROVENANCE. Hanayo has no closed form in the paper and no public reference
+# implementation. The schedule in hanayo_schedule.py was DERIVED from Chimera via
+# the block swap the paper documents (Fig 5) and then verified character for
+# character against every schedule figure in the paper -- Fig 3(d), Fig 6(a),
+# and both panels of Fig 6(b): 20 device rows over four (P, W, M) settings. See
+# hanayo_fig3d_fixture.md.
+#
+# WHY A COPY OF forward_backward_vshape_pipelining. W is a SWEPT axis, so
+# vp_size = 2W is variable, and every V branch in the tree asserts vp_size == 2.
+# Generalising them would delete that assert from under zb_v / v_min / v_half /
+# dualpipev, which have measured cells that must stay byte-reproducible. Copying
+# costs ~400 duplicated lines and buys the guarantee that a Hanayo bug cannot
+# regress four shipped policies.
+#
+# THE COMPLETE DIFF FROM THE PARENT (nothing else was touched):
+#   1  function name
+#   2  zbv_mem_setup parameter dropped
+#   3  docstring, chunk-count asserts, local imports from hanayo_schedule
+#   4  nodes <- build_hanayo_schedule(pp_size, W, M)
+#   5  HANAYO_DEBUG instead of ZBV_DEBUG
+#   6  all per-chunk buffers sized 2W; roles and V vertices derived from the
+#      GLOBAL stage; local handoff buffers keyed by producing chunk; 4W PGs
+#   7  forward input:  vertex_before(chunk)  instead of  is_last and chunk == 1
+#   8  forward output: vertex_after(chunk)   instead of  is_last and chunk == 0
+#   9  backward grad-in:  vertex_after(chunk)
+#  10  B is a FULL backward_step, not backward_step_input
+#  11  backward grad-out: vertex_before(chunk)
+#  12  do_weight removed
+#  13  a W node is now an AssertionError, not a dispatch target
+#  14  vertex-leak assert reports per-chunk counts
+#  15  comm-queue drain loops over 2W chunks, not 2
+#  15b f_count sized 2W, not [0, 0] -- missed in the first pass, IndexError at W>=2
+#  16  WeightGradStore.assert_empty kept, reframed as a no-split guard
+#  17  grad_sync_func loops over 2W chunks, not 2
+#
+# NOT DIFFERENT, deliberately: comm placement (the shared ZB passes), the
+# RECV/SEND queue discipline, vp_first / vp_last semantics, and the ASAP timing
+# model. Those are what make the cross-policy comparison fair.
+#
+# UNVERIFIED ON HARDWARE. The first smoke test must check, in order:
+#   (a) the vertex_after / local_hops cross-check assert does not fire at W=1
+#       (where it degenerates to the parent's single vertex) NOR at W=3;
+#   (b) validate_communication passes inside run_schedule_passes for 4W PGs --
+#       BitPipe's 8-PG table is the precedent, and a cross-matched irecv there is
+#       silent, not fatal;
+#   (c) one iteration completes without a hang at a payload above NCCL_BUFFSIZE;
+#   (d) wgrad vs zb_v at --rtol 0 for W=1 (same layout, single replica, so
+#       bit-identical is the expectation), then W=3 against the same reference.
+# ============================================================================
+
+
+def _hanayo_dir_groups(p2p_communicator, config, W):
+    """One NCCL communicator per (chunk, direction) chain: 4W of them.
+
+    wire_pred(chunk, fwd) is (chunk % 2 == 0) == fwd -- even chunks descend a
+    wave, odd chunks ascend it -- so chunk c's forward shares a wire with chunk
+    c+1's backward. On one communicator those cross-match AND serialise on the
+    PG's internal NCCL stream.
+
+    Its OWN cache, not _ZBV_DIR_GROUPS. Sharing that one would hand a four-entry
+    dict to a policy that indexes chunk 2, which is the KeyError BitPipe hit when
+    it went from 2 chunks to 4. Keyed by W as well as by nothing else, because a
+    process runs exactly one policy at one W.
+    """
+    global _HANAYO_DIR_GROUPS
+    if _HANAYO_DIR_GROUPS is not None:
+        return _HANAYO_DIR_GROUPS
+
+    from megatron.core.pipeline_parallel.hanayo_schedule import wire_pred
+
+    pp_group = p2p_communicator.pp_group
+    ranks = torch.distributed.get_process_group_ranks(pp_group)
+    groups = {}
+    # new_group() is collective over the default group: same order on every rank.
+    for chunk in range(2 * W):
+        for fwd in (True, False):
+            groups[(chunk, fwd)] = torch.distributed.new_group(ranks)
+
+    dev = torch.cuda.current_device()
+    dt = config.pipeline_dtype
+    is_first = p2p_communicator.is_pp_first_stage
+    is_last = p2p_communicator.is_pp_last_stage
+    prev_rank = p2p_communicator.prev_rank
+    next_rank = p2p_communicator.next_rank
+
+    def _warm(pg, pred):
+        # NCCL connects a peer pair lazily inside ncclGroupEnd(), and that connect
+        # blocks until the peer posts the matching op. Warm each pg in the exact
+        # direction it will be used or the first real op wedges there.
+        ops = []
+        if pred:
+            if not is_first:
+                ops.append(_dist.P2POp(_dist.irecv,
+                                       torch.zeros(1, dtype=dt, device=dev), prev_rank, pg))
+            if not is_last:
+                ops.append(_dist.P2POp(_dist.isend,
+                                       torch.zeros(1, dtype=dt, device=dev), next_rank, pg))
+        else:
+            if not is_last:
+                ops.append(_dist.P2POp(_dist.irecv,
+                                       torch.zeros(1, dtype=dt, device=dev), next_rank, pg))
+            if not is_first:
+                ops.append(_dist.P2POp(_dist.isend,
+                                       torch.zeros(1, dtype=dt, device=dev), prev_rank, pg))
+        if ops:
+            for r in _dist.batch_isend_irecv(ops):
+                r.wait()
+        torch.cuda.synchronize()
+
+    for (chunk, fwd), pg in groups.items():
+        _warm(pg, wire_pred(chunk, fwd))
+
+    import os as _os
+    if _os.environ.get('HANAYO_DEBUG') == '1':
+        _r = torch.distributed.get_rank()
+        for (chunk, fwd), pg in groups.items():
+            print(f"[PG rank{_r}] key=(c{chunk},fwd={fwd}) "
+                  f"pred={wire_pred(chunk, fwd)} name={pg.group_name}", flush=True)
+
+    _HANAYO_DIR_GROUPS = groups
+    return _HANAYO_DIR_GROUPS
+
+
+def forward_backward_hanayo_pipelining(
+    *,
+    forward_step_func,
+    data_iterator,
+    model,
+    num_microbatches: int,
+    seq_length: int,
+    micro_batch_size: int,
+    decoder_seq_length=None,
+    forward_only: bool = False,
+    collect_non_loss_data: bool = False,
+    first_val_step=None,
+    adjust_tensor_shapes_fn=None,
+    p2p_communicator=None,
+    pg_collection=None,
+    force_all_reduce=False,
+):
+    """Hanayo executor (PP>1, VP=2W, wave-like V stack), comm-node-driven.
+
+    A COPY of forward_backward_vshape_pipelining, not a shared generalisation.
+    zb_v / v_min / v_half / dualpipev have measured cells that must stay
+    byte-reproducible, and generalising their branch means deleting its
+    `vp_size == 2` assert -- exactly the kind of edit that puts four shipped
+    policies behind every future Hanayo change.
+
+    THREE THINGS DIFFER, all because W is a swept axis:
+      1. 2W chunks per device, not 2. Every per-chunk buffer is sized 2W.
+      2. 2W-1 V vertices, not 1, ALTERNATING between device p-1 (inside a wave)
+         and device 0 (between waves). The original hardcodes
+         `is_last and chunk == 0/1`, which cannot express that. Here every handoff
+         is derived from the GLOBAL stage via hanayo_schedule.stage_of, and the
+         local buffers are keyed by the PRODUCING CHUNK so one device can hold
+         several vertices -- device p-1 holds W of them.
+      3. 4W direction-split PGs, not 4, on their own cache. Sharing
+         _ZBV_DIR_GROUPS would hand ZB-V's four-entry dict to a policy that
+         indexes chunk 2 -- the KeyError BitPipe hit when it went to 8 PGs.
+
+    AND ONE THING IS REMOVED: Hanayo does not split the backward. The paper's
+    figures show exactly two block classes per device and never a third, so there
+    are no W nodes, no WeightGradStore, and B is a full backward_step -- closer to
+    the chimera executor than to this one's parent in that respect.
+    """
+    from megatron.core.pipeline_parallel.hanayo_schedule import (
+        build_hanayo_schedule, device_of, local_hops, stage_of,
+    )
+    assert isinstance(model, list) and len(model) % 2 == 0 and len(model) >= 2, (
+        f"Hanayo expects an even number of model chunks (2W), got {len(model)}"
+    )
+    n_chunks_local = len(model)
+    W = n_chunks_local // 2
+    assert isinstance(data_iterator, list) and len(data_iterator) == n_chunks_local, \
+        f"expects {n_chunks_local} data iterators, got {len(data_iterator)}"
+
+    config = get_model_config(model[0])
+
+    # ---- setup (identical to the other zbv path) ----
+    if p2p_communicator is None and pg_collection is None:
+        p2p_communicator = P2PCommunicator(
+            pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
+        )
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        cp_group = parallel_state.get_context_parallel_group()
+        cp_size = cp_group.size()
+        embd_group = parallel_state.get_embedding_group(
+            check_initialized=False)
+        pos_emb_group = parallel_state.get_position_embedding_group(
+            check_initialized=False)
+        pp_group = parallel_state.get_pipeline_model_parallel_group()
+        pg_collection = ProcessGroupCollection()
+        pg_collection.tp = tp_group
+        pg_collection.pp = pp_group
+        pg_collection.embd = embd_group
+        pg_collection.pos_embd = pos_emb_group
+        pg_collection.cp = cp_group
+        pg_collection.dp_cp = parallel_state.get_data_parallel_group(
+            with_context_parallel=True, partial_data_parallel=False
+        )
+    else:
+        assert hasattr(p2p_communicator, 'config')
+        assert hasattr(pg_collection, 'tp')
+        assert hasattr(pg_collection, 'cp')
+        tp_group = pg_collection.tp
+        cp_group = pg_collection.cp
+        cp_size = cp_group.size()
+
+    if config.finalize_model_grads_func is not None and not forward_only:
+        embedding_module = clear_embedding_activation_buffer(
+            config, model, p2p_communicator.is_pp_last_stage
+        )
+
+    if config.timers is not None:
+        config.timers('forward-backward',
+                      log_level=1).start(barrier=config.barrier_with_L1_time)
+
+    no_sync_func = config.no_sync_func
+    if isinstance(no_sync_func, list):
+        def multi_no_sync():
+            stack = contextlib.ExitStack()
+            for f in config.no_sync_func:
+                stack.enter_context(f())
+            return stack
+        no_sync_func = multi_no_sync
+    if no_sync_func is None:
+        no_sync_func = contextlib.nullcontext
+    no_sync_context = None
+
+    def disable_grad_sync():
+        nonlocal no_sync_context
+        if no_sync_context is None:
+            no_sync_context = no_sync_func()
+            no_sync_context.__enter__()
+
+    def enable_grad_sync():
+        nonlocal no_sync_context
+        if no_sync_context is not None:
+            no_sync_context.__exit__(None, None, None)
+            no_sync_context = None
+
+    disable_grad_sync()
+
+    tensor_shape = (seq_length // cp_size,
+                    micro_batch_size, config.hidden_size)
+    if config.sequence_parallel:
+        tensor_shape = (
+            tensor_shape[0] // tp_group.size(), tensor_shape[1], tensor_shape[2])
+
+    pp_size = p2p_communicator.total_stages
+    rank = p2p_communicator.current_stage
+    S_stages = 2 * pp_size * W
+    nodes = build_hanayo_schedule(pp_size, W, num_microbatches)[rank]
+
+    import sys as _sys
+    # Own debug switch: two policies sharing one is how a trace gets attributed
+    # to the wrong executor.
+    _dbg = os.environ.get('HANAYO_DEBUG') == '1'
+
+    def _log(msg):
+        if _dbg:
+            print(f"[HANAYO rank{rank}] {msg}", file=_sys.stderr, flush=True)
+
+    _log(f"start: pp_size={pp_size} W={W} S={S_stages} M={num_microbatches} "
+         f"nodes={len(nodes)}")
+
+    # ---- buffers, all sized 2W ----
+    nc = n_chunks_local
+    input_tensors = [[] for _ in range(nc)]   # per-chunk FIFO for backward
+    output_tensors = [[] for _ in range(nc)]
+    # V-vertex handoffs keyed by the PRODUCING chunk c (the c -> c+1 handoff).
+    # A dict, not one shared list: device p-1 holds W vertices and device 0 holds
+    # W-1, so a single buffer would interleave two different vertices' tensors and
+    # hand chunk c+1 an activation from another wave. The shapes match, so nothing
+    # would crash.
+    local_fwd = {}
+    local_bwd = {}
+    recv_fwd_q = [[] for _ in range(nc)]
+    recv_bwd_q = [[] for _ in range(nc)]
+    send_fwd_q = [[] for _ in range(nc)]
+    send_bwd_q = [[] for _ in range(nc)]
+    forward_data_store = []
+    total_num_tokens = torch.zeros([], dtype=torch.int, device="cuda")
+
+    # No WeightGradStore: Hanayo does not split the backward.
+
+    is_first = p2p_communicator.is_pp_first_stage
+    is_last = p2p_communicator.is_pp_last_stage
+
+    # ---- roles, decided by GLOBAL stage only (BitPipe lesson 3) ----
+    def gstage(chunk):
+        return stage_of(pp_size, W, rank, chunk)
+
+    def vp_first(chunk):
+        return gstage(chunk) == 0                       # embedding, no input
+
+    def vp_last(chunk):
+        return gstage(chunk) == S_stages - 1            # loss, no output
+
+    def vertex_after(chunk):
+        """Does chunk's forward output hand off LOCALLY to chunk+1?"""
+        return (chunk + 1 < nc) and gstage(chunk) + 1 == gstage(chunk + 1)
+
+    def vertex_before(chunk):
+        """Does chunk's forward input arrive LOCALLY from chunk-1?"""
+        return chunk > 0 and vertex_after(chunk - 1)
+
+    # Cross-check against the schedule module's own list. If these two disagree the
+    # executor and the verifier are describing different schedules, and the run
+    # would still complete.
+    _mine = [(s, s1) for s, s1 in local_hops(pp_size, W)
+             if device_of(pp_size, s) == rank]
+    _found = [c for c in range(nc) if vertex_after(c)]
+    assert len(_found) == len(_mine), (
+        f"rank {rank}: vertex_after finds {len(_found)} local handoffs "
+        f"(after chunks {_found}) but local_hops says {len(_mine)} ({_mine})"
+    )
+    _log(f"stages={[gstage(c) for c in range(nc)]} local-after={_found} "
+         f"first={[c for c in range(nc) if vp_first(c)]} "
+         f"last={[c for c in range(nc) if vp_last(c)]}")
+
+    # ---- direction-split PGs: 4W groups, keyed (chunk, fwd), OWN cache ----
+    pgs = _hanayo_dir_groups(p2p_communicator, config, W)
+    prev_rank = p2p_communicator.prev_rank
+    next_rank = p2p_communicator.next_rank
+    dev = torch.cuda.current_device()
+    # [(handle, tensor)] in-flight isend
+    sends = []
+
+    def _to_next(node):
+        # comm_direction NEXT -> peer is next_rank, PREV -> prev_rank
+        return str(node.comm_direction).endswith('NEXT')
+
+    def _prune_sends():
+        sends[:] = [(h, t) for h, t in sends if not h.is_completed()]
+
+    def do_recv(node, fwd):
+        chunk = node.chunk
+        src = next_rank if _to_next(node) else prev_rank
+        pg = pgs[(chunk, fwd)]
+        t = torch.empty(tensor_shape, requires_grad=True, device=dev,
+                        dtype=config.pipeline_dtype)
+        h = _dist.batch_isend_irecv([_dist.P2POp(_dist.irecv, t, src, pg)])[0]
+        h.wait()
+        (recv_fwd_q if fwd else recv_bwd_q)[chunk].append([t])
+
+    def do_send(node, fwd):
+        chunk = node.chunk
+        q = (send_fwd_q if fwd else send_bwd_q)[chunk]
+        t = q.pop(0)
+        x = t[0] if isinstance(t, list) else t
+        dst = next_rank if _to_next(node) else prev_rank
+        pg = pgs[(chunk, fwd)]
+        s = x if x.dtype == config.pipeline_dtype else x.to(
+            config.pipeline_dtype)
+        h = _dist.batch_isend_irecv([_dist.P2POp(_dist.isend, s, dst, pg)])[0]
+        sends.append((h, s))
+        if fwd and x._base is None:
+            deallocate_output_tensor(x, config.deallocate_pipeline_outputs)
+
+    # ---- F / B ----
+    # Sized 2W like every other per-chunk structure. This one was MISSED in the
+    # first pass: the buffers above were converted by name, and `range(2)` was
+    # found by grep, but a bare two-element literal `[0, 0]` matched neither. It
+    # is invisible at W=1 -- exactly 2 chunks -- and IndexError's on the first
+    # forward of chunk 2 at W>=2. The lesson generalises: when copying a
+    # 2-chunk executor, the thing to search for is not `range(2)` but every
+    # container indexed by `chunk`.
+    f_count = [0] * nc
+
+    def do_forward(node):
+        chunk, mb = node.chunk, node.microbatch
+        if _dbg:
+            m = model[chunk]
+            print(f"[MODEL rank{rank}] chunk={chunk} "
+                  f"pre_process={getattr(m,'pre_process',None)} "
+                  f"post_process={getattr(m,'post_process',None)} "
+                  f"vp_last={vp_last(chunk)} vp_first={vp_first(chunk)}",
+                  file=_sys.stderr, flush=True)
+        if vp_first(chunk):
+            input_tensor = None
+        elif vertex_before(chunk):
+            input_tensor = local_fwd[chunk - 1].pop(0)        # V-vertex local
+        else:
+            input_tensor = recv_fwd_q[chunk].pop(
+                0)           # from RECV_FORWARD
+
+        if _dbg:
+            from megatron.core.utils import get_attr_wrapped_model
+            try:
+                pre = get_attr_wrapped_model(model[chunk], 'pre_process')
+                post = get_attr_wrapped_model(model[chunk], 'post_process')
+            except Exception as e:
+                pre = post = f'err:{e}'
+            print(f"[MODEL2 rank{rank}] chunk={chunk} pre={pre} post={post}",
+                  file=_sys.stderr, flush=True)
+        output_tensor, num_tokens = forward_step(
+            forward_step_func,
+            data_iterator[chunk],
+            model[chunk],
+            num_microbatches,
+            input_tensor,
+            forward_data_store,
+            config,
+            cp_group_size=cp_size,
+            collect_non_loss_data=collect_non_loss_data,
+            checkpoint_activations_microbatch=None,
+            is_first_microbatch=check_first_val_step(
+                first_val_step, forward_only, f_count[chunk] == 0
+            ),
+            current_microbatch=mb,
+            vp_stage=chunk,
+            is_last_stage=vp_last(chunk),
+        )
+        f_count[chunk] += 1
+        nonlocal total_num_tokens
+        total_num_tokens += num_tokens
+
+        orig = output_tensor[0] if isinstance(
+            output_tensor, list) else output_tensor
+        if vp_last(chunk):
+            pass                                              # loss: no send
+        elif vertex_after(chunk):
+            # V-vertex: chunk out -> chunk+1 in (local, no comm node). Detach so
+            # chunk+1's backward does not free this chunk's saved tensor; cast to
+            # pipeline_dtype so the consumer does not run fp32.
+            detached = [t.detach().to(config.pipeline_dtype).requires_grad_() for t in
+                        (output_tensor if isinstance(output_tensor, list) else [output_tensor])]
+            local_fwd.setdefault(chunk, []).append(detached)
+            if orig._base is None:
+                deallocate_output_tensor(
+                    orig, config.deallocate_pipeline_outputs)
+        else:
+            # SEND_FORWARD will send
+            send_fwd_q[chunk].append(output_tensor)
+
+        if not forward_only:
+            input_tensors[chunk].append(input_tensor)
+            output_tensors[chunk].append(output_tensor)
+
+    def do_backward(node):
+        chunk, mb = node.chunk, node.microbatch
+        input_tensor = input_tensors[chunk].pop(0)
+        output_tensor = output_tensors[chunk].pop(0)
+
+        if vp_last(chunk):
+            output_tensor_grad = None                          # loss stage seed
+        elif vertex_after(chunk):
+            output_tensor_grad = local_bwd[chunk].pop(0)       # V-vertex local
+        else:
+            output_tensor_grad = recv_bwd_q[chunk].pop(
+                0)      # from RECV_BACKWARD
+
+        # FULL backward: Hanayo has no W nodes. backward_step_input would defer
+        # the wgrad into a queue nothing ever pops, so WeightGradStore.assert_empty
+        # would fire -- the safe failure. The dangerous direction does not exist
+        # here because there is no W node to mis-pair with.
+        input_tensor_grad = backward_step(
+            input_tensor, output_tensor, output_tensor_grad, config
+        )
+
+        if vp_first(chunk):
+            pass                                               # rank0 chunk0: grad vanishes
+        elif vertex_before(chunk):
+            local_bwd.setdefault(chunk - 1, []).append(
+                input_tensor_grad)                             # V-vertex local
+        else:
+            # SEND_BACKWARD will send
+            send_bwd_q[chunk].append(input_tensor_grad)
+
+    # ---- main loop: follow the scheduled node order verbatim ----
+    for i, node in enumerate(nodes):
+        if _dbg:
+            print(f"[NODE rank{rank}] i={i}/{len(nodes)} {node.type.value} "
+                  f"c{node.chunk} mb{node.microbatch}", file=_sys.stderr, flush=True)
+        t = node.type.value
+        if t == 'F':
+            do_forward(node)
+        elif t == 'RECV_FORWARD':
+            do_recv(node, fwd=True)
+        elif t == 'SEND_FORWARD':
+            do_send(node, fwd=True)
+        elif t == 'B':
+            if not forward_only:
+                do_backward(node)
+        elif t == 'RECV_BACKWARD':
+            if not forward_only:
+                do_recv(node, fwd=False)
+        elif t == 'SEND_BACKWARD':
+            if not forward_only:
+                do_send(node, fwd=False)
+        elif t == 'W':
+            raise AssertionError(
+                "Hanayo emitted a W node. It does not split the backward -- the "
+                "paper's figures show two block classes per device and never a "
+                "third -- so a W node means the generator and this executor "
+                "disagree about which policy is running.")
+        else:
+            pass                                               # POST_VALIDATION etc: unused
+        _prune_sends()
+
+    # drain remaining sends before buffers are reused next iteration
+    for h, _t in sends:
+        h.wait()
+    sends.clear()
+    assert not any(local_fwd.values()) and not any(local_bwd.values()), (
+        f"unconsumed V-vertex handoff on rank {rank}: "
+        f"fwd={ {c: len(v) for c, v in local_fwd.items() if v} } "
+        f"bwd={ {c: len(v) for c, v in local_bwd.items() if v} }. With 2W-1 "
+        f"vertices a leak means a handoff produced by chunk c was consumed as if "
+        f"it came from a different chunk."
+    )
+    for c in range(nc):
+        assert not recv_fwd_q[c] and not recv_bwd_q[c] and not send_fwd_q[c] and not send_bwd_q[c], (
+            f"unconsumed comm queue rank{rank} chunk{c}: "
+            f"rf={len(recv_fwd_q[c])} rb={len(recv_bwd_q[c])} "
+            f"sf={len(send_fwd_q[c])} sb={len(send_bwd_q[c])}"
+        )
+
+    if not forward_only:
+        # Still meaningful for a policy with NO W nodes: the store must be
+        # untouched. If a future edit routes a B through backward_step_input, the
+        # wgrad lands in a queue nothing pops and this fires -- which is the
+        # failure we want, since silently deferring a wgrad forever would just
+        # drop it from the gradient.
+        WeightGradStore.assert_empty()
+
+    if not forward_only:
+        enable_grad_sync()
+        if config.grad_sync_func is not None:
+            # range(nc), not range(2): with 2W chunks the hardcoded 2 would sync
+            # only the first wave's gradients and silently leave the rest
+            # un-reduced. At DP=1 grad_sync_func is usually None, so this would
+            # not show up until the first data-parallel run.
+            if isinstance(config.grad_sync_func, list):
+                for chunk in range(nc):
+                    config.grad_sync_func[chunk](model[chunk].parameters())
+            else:
+                for chunk in range(nc):
+                    config.grad_sync_func(model[chunk].parameters())
+
+    if config.finalize_model_grads_func is not None and not forward_only:
+        finish_embedding_wgrad_compute(
+            config, embedding_module, p2p_communicator.is_pp_last_stage, tp_group
+        )
         config.finalize_model_grads_func(
             model,
             total_num_tokens if config.calculate_per_token_loss else None,
