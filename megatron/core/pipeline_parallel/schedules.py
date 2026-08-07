@@ -315,6 +315,12 @@ def get_forward_backward_func(pp_size: Optional[int] = None, vp_size: Optional[i
         elif _sched in ('zb_h1', 'zb_h2'):
             forward_backward_func = partial(
                 forward_backward_zb_pipelining, zb_policy=_sched)
+        elif _sched == 'dynapipe_wfc':
+            forward_backward_func = partial(
+                forward_backward_zb_pipelining, zb_policy=_sched)
+        elif _sched == '1f1b_bw':
+            forward_backward_func = partial(
+                forward_backward_zb_pipelining, zb_policy=_sched)
         elif _sched == 'zb_v':
             forward_backward_func = forward_backward_zbv_pipelining
         elif _sched in ('v_min', 'v_half'):
@@ -330,7 +336,7 @@ def get_forward_backward_func(pp_size: Optional[int] = None, vp_size: Optional[i
         # wrong. Assert instead of trusting the chain above.
         assert not (
             _sched in ('zb_h1', 'zb_h2', 'zb_v', 'v_min',
-                       'v_half', 'chimera', 'tessel_x', 'bitpipe', 'dualpipev', 'hanayo')
+                       'v_half', 'chimera', 'tessel_x', 'bitpipe', 'dualpipev', 'hanayo', 'dynapipe_wfc', '1f1b_bw')
             and forward_backward_func in (
                 forward_backward_pipelining_with_interleaving,
                 forward_backward_pipelining_without_interleaving)

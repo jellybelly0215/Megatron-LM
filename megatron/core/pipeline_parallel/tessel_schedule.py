@@ -132,7 +132,7 @@ DEFAULT_BSPAN = 2
 # Smallest budget for which the search returned a zero-bubble repetend at PP=4.
 # Budget is in units of one chunk-activation, matching the Block.memory model
 # (+1 per forward, -1 per backward).
-DEFAULT_BUDGET = 8
+DEFAULT_BUDGET = 4
 
 PLACEMENT = "xshape"
 

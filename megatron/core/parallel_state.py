@@ -1716,7 +1716,7 @@ def _bitpipe_stage_check(ignore_virtual, vp_stage, want_first):
 def is_pipeline_first_stage(ignore_virtual=True, vp_stage=None):
     """Return True if in the first pipeline model-parallel stage, False otherwise."""
     import os as _os
-    if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
+    if _os.environ.get('PIPELINE_SCHEDULE') in ('chimera', 'tessel_x'):
         return _chimera_stage_check(ignore_virtual, vp_stage, want_first=True)
     if _os.environ.get('PIPELINE_SCHEDULE') == 'bitpipe':          # <-- 추가
         return _bitpipe_stage_check(ignore_virtual, vp_stage, want_first=True)
@@ -1732,7 +1732,7 @@ def is_pipeline_last_stage(ignore_virtual=True, vp_stage=None):
     """Return True if in the last pipeline-model-parallel stage, False otherwise."""
     import os as _os
     _sched = _os.environ.get('PIPELINE_SCHEDULE')
-    if _sched == 'chimera':
+    if _sched in ('chimera', 'tessel_x'):
         return _chimera_stage_check(ignore_virtual, vp_stage, want_first=False)
     if _sched == 'bitpipe':                                        # <-- 추가
         return _bitpipe_stage_check(ignore_virtual, vp_stage, want_first=False)

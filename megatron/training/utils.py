@@ -450,7 +450,7 @@ def _is_loss_rank():
     """
     import os as _os
     _sched = _os.environ.get('PIPELINE_SCHEDULE')
-    if _sched in ('chimera', 'bitpipe'):
+    if _sched in ('chimera', 'tessel_x', 'bitpipe'):
         # Two loss heads, each holding M/2 microbatches:
         #   chimera : rank0/chunk1 (replica1) and rank d-1/chunk0 (replica0)
         #   bitpipe : rank0/c1     (down)     and rank d-1/c3     (up)

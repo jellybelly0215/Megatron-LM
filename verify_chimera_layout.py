@@ -30,7 +30,7 @@ CASES = [8, 16, 24, 32]          # num_layers; all divisible by PP*VP
 
 def expected(sched, L, d, r, chunk):
     """Independent re-derivation, so this is a real check and not a tautology."""
-    if sched == 'chimera':
+    if sched in ('chimera', 'tessel_x'):
         n = L // d                                   # full stage per chunk
         stage = r if chunk == 0 else (d - 1 - r)
     elif sched in ('zb_v', 'v_min', 'v_half'):
@@ -91,16 +91,16 @@ def main():
                       f"{'ok' if ok else 'FAIL'}")
 
         # every global layer must be covered; twice for Chimera (2 replicas)
-        want = 2 if SCHED == 'chimera' else 1
+        want = 2 if SCHED in ('chimera', 'tessel_x') else 1
         missing = [i for i in range(L) if coverage.get(i, 0) != want]
         total = sum(n for (_r, _c, n, *_x) in rows)
-        want_total = L * (2 if SCHED == 'chimera' else 1)
+        want_total = L * (2 if SCHED in ('chimera', 'tessel_x') else 1)
         tag = "ok" if (not missing and total ==
                        want_total and not fail) else "FAIL"
         print(f"L={L:>3}: layers/rank={total//PP:>3} total={total:>4} "
               f"(want {want_total})  coverage x{want}: "
               f"{'complete' if not missing else f'BROKEN {missing[:6]}'}  -> {tag}")
-        if not missing and SCHED == 'chimera':
+        if not missing and SCHED in ('chimera', 'tessel_x'):
             pass
 
     print()

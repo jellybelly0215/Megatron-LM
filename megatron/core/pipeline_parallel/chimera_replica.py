@@ -72,7 +72,7 @@ _EAGER_CHUNK = None     # chunk whose reduction is already issued this iteration
 
 
 def chimera_enabled() -> bool:
-    return os.environ.get("PIPELINE_SCHEDULE") == "chimera"
+    return os.environ.get("PIPELINE_SCHEDULE") in ("chimera", "tessel_x")
 
 
 def _dbg(msg):

@@ -169,7 +169,7 @@ def get_num_layers_to_build(
 
         import os as _os
         _sched = _os.environ.get('PIPELINE_SCHEDULE')
-        if _sched == 'chimera':
+        if _sched in ('chimera', 'tessel_x'):
             # CHIMERA IS NOT INTERLEAVING. Its two chunks are two MODEL REPLICAS
             # (down pipeline / up pipeline), not two slices of one model, so each
             # chunk is a FULL pipeline stage:

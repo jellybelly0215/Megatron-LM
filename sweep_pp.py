@@ -24,6 +24,7 @@ import re
 import statistics
 import subprocess
 import sys
+import time
 import itertools
 
 PP = 4
@@ -63,6 +64,7 @@ VP_POLICIES = ['interleaved_1f1b', 'looped_bfs']
 # gradient_accumulation_fusion is ON. For a fair comparison we therefore enable
 # fusion for EVERY policy (see build_cmd), so the only thing that varies across
 # rows is the pipeline schedule itself, not the wgrad GEMM path.
+DYNAPIPE_POLICIES = ['dynapipe_wfc', '1f1b_bw']
 ZBH_POLICIES = ['zb_h1', 'zb_h2']   # non-VP, vp=0 (N/A)
 ZBV_POLICY = 'zb_v'                  # fixed VP=2
 ZBV_VP = 2
@@ -88,6 +90,10 @@ CHIMERA_VP = 2
 #  - Costs 2*M_theta weights like chimera, and exactly 2x chimera's p2p volume
 #    (4(D-1) cross-device messages per microbatch vs 2(D-1)); expect OOM in
 #    roughly chimera's cells and a comm penalty on this TCP box.
+TESSEL_POLICY = 'tessel_x'
+TESSEL_MEM8 = 'tessel_x_mem8'
+TESSEL_VP = CHIMERA_VP
+TESSEL_MIN_M = 8          # 2 * NR of xshape_p4_b2_mem8.json
 BITPIPE_POLICY = 'bitpipe'
 BITPIPE_VP = 4
 # Ablation label: identical schedule, eager gradient sync OFF (paper Fig 5a).
@@ -100,6 +106,10 @@ BITPIPE_POLICIES = (BITPIPE_POLICY, BITPIPE_NOEAGER)
 POLICY_ENV = {
     BITPIPE_NOEAGER: dict(PIPELINE_SCHEDULE=BITPIPE_POLICY,
                           BITPIPE_EAGER_SYNC='0'),
+    TESSEL_POLICY: dict(PIPELINE_SCHEDULE='tessel_x',
+                        TESSEL_MEM_BUDGET='4', TESSEL_BSPAN='2'),
+    TESSEL_MEM8:   dict(PIPELINE_SCHEDULE='tessel_x',
+                        TESSEL_MEM_BUDGET='8', TESSEL_BSPAN='2'),
 }
 DUALPIPEV_POLICY = 'dualpipev'
 DUALPIPEV_VP = 2
@@ -113,15 +123,35 @@ HANAYO_POLICY = 'hanayo'
 # Flip to [BITPIPE_NOEAGER] for the eager-sync ablation -- and consider trimming
 # MODELS/BATCH first, since the measured overlap window is O(PP) compute nodes
 # and independent of M, so the ablation only needs a few representative cells.
-RERUN_POLICIES = [HANAYO_POLICY]
+RERUN_POLICIES = ['dynapipe_wfc']
 
 ITER_RE = re.compile(r'elapsed time per iteration \(ms\):\s*([\d.]+)')
 MEM_RE = re.compile(r'max allocated:\s*([\d.]+)')
 OOM_RE = re.compile(
     r'out of memory|CUDA out of memory|OutOfMemoryError|Failed to CUDA calloc',
     re.I)
+# Optional Megatron-side instrumentation. Emit ONE line per schedule build:
+#   print(f"[PP-SCHED-BUILD] policy={pol} M={M} ms={elapsed_ms:.2f}", flush=True)
+# Absent -> sched_ms is recorded as '' and nothing else changes.
+SCHED_RE = re.compile(r'\[PP-SCHED-BUILD\][^\n]*?ms=([\d.]+)')
+
+# Search-cost columns (appended; never reorder or remove existing ones):
+#   wall_s     total wall clock of the cell subprocess. The honest cost of
+#              EVALUATING ONE CANDIDATE, which is what a chooser pays per
+#              config it profiles.
+#   startup_s  wall_s minus measured iteration time = fixed per-candidate
+#              overhead (torchrun spawn, NCCL rendezvous, model build, data
+#              loader). A chooser that profiles N candidates pays N * this,
+#              and N is proportional to the size of the policy axis -- so this
+#              cost lands on the policy-aware side, not on the baselines'.
+#   n_iters    how many per-iteration samples were parsed. Needed to interpret
+#              e2e_s and to detect truncated cells.
+#   sched_ms   cumulative schedule-builder time inside the run. This is the
+#              cost that the lru_cache fix suppressed; recording it keeps the
+#              suppression auditable instead of invisible.
 CSV_FIELDS = ['model', 'seq', 'gbs', 'mbs', 'M', 'policy', 'vp',
-              'median_ms', 'mean_ms', 'e2e_s', 'peak_MB', 'status']
+              'median_ms', 'mean_ms', 'e2e_s', 'peak_MB', 'status',
+              'wall_s', 'startup_s', 'n_iters', 'sched_ms']
 
 
 def hanayo_waves(layers):
@@ -147,6 +177,9 @@ def cells():
                     yield (model, seq, mbs, gbs, M, pol, 0)   # vp=0 means N/A
                 for pol in ZBH_POLICIES:
                     # ZB-H1/H2: non-VP, vp=0
+                    yield (model, seq, mbs, gbs, M, pol, 0)
+                for pol in DYNAPIPE_POLICIES:
+                    # wait-free-cyclic: non-VP, vp=0, same as ZB-H1/H2 shape
                     yield (model, seq, mbs, gbs, M, pol, 0)
                 # ZB-V: fixed 2 chunks; needs layers divisible by PP*2.
                 for vp in hanayo_waves(layers):
@@ -177,6 +210,8 @@ def cells():
                 # above -- it also covers models where layers % (PP*2) != 0.
                 if layers % PP == 0:
                     yield (model, seq, mbs, gbs, M, CHIMERA_POLICY, CHIMERA_VP)
+                    if M >= TESSEL_MIN_M:
+                        yield (model, seq, mbs, gbs, M, TESSEL_POLICY, TESSEL_VP)
                 for pol in VP_POLICIES:
                     for vp in vps:
                         yield (model, seq, mbs, gbs, M, pol, vp)
@@ -234,7 +269,7 @@ def build_cmd(model, seq, mbs, gbs, pol, vp, a):
     if pol in VP_POLICIES:
         cmd += ['--num-layers-per-virtual-pipeline-stage',
                 str(c['layers'] // (PP * vp))]
-    elif pol == CHIMERA_POLICY:
+    elif pol in (CHIMERA_POLICY, TESSEL_POLICY):
         # Must be --num-virtual-stages-per-pipeline-rank, NOT
         # --num-layers-per-virtual-pipeline-stage. The latter derives
         # vp_size = layers // (PP * n), which cannot express vp=2 when
@@ -263,7 +298,7 @@ def vp_field(pol, vp):
     """CSV vp value: numeric for chunked policies (interleaved/looped_bfs/zb_v),
     empty for single-chunk policies (gpipe/1f1b/zb_h1/zb_h2)."""
     if pol in VP_POLICIES or pol in (ZBV_POLICY, *VSHAPE_POLICIES,
-                                     CHIMERA_POLICY, *BITPIPE_POLICIES, DUALPIPEV_POLICY, HANAYO_POLICY):
+                                     CHIMERA_POLICY, TESSEL_POLICY, TESSEL_MEM8, *BITPIPE_POLICIES, DUALPIPEV_POLICY, HANAYO_POLICY):
         return vp
     return ''
 
@@ -298,7 +333,9 @@ def _gpu_alive():
 def run_cell(model, seq, mbs, gbs, pol, vp, a):
     cmd, env = build_cmd(model, seq, mbs, gbs, pol, vp, a)
     iters, peak, oom, crashed, timed_out, tail = [], 0.0, False, False, False, []
+    sched_ms = 0.0
     p = None
+    t_wall0 = time.monotonic()
     try:
         p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -321,6 +358,9 @@ def run_cell(model, seq, mbs, gbs, pol, vp, a):
             m = MEM_RE.search(line)
             if m:
                 peak = max(peak, float(m.group(1)))
+            m = SCHED_RE.search(line)
+            if m:
+                sched_ms += float(m.group(1))
         rc = p.returncode
         if rc != 0 and not iters and not oom and not timed_out:
             crashed = True
@@ -334,6 +374,9 @@ def run_cell(model, seq, mbs, gbs, pol, vp, a):
             except Exception:
                 pass
         _cleanup_workers()
+    # After _cleanup_workers so wall_s covers the full cost of occupying the
+    # GPUs for this candidate, including teardown.
+    wall_s = time.monotonic() - t_wall0
     steady = iters[a.warmup:] if len(iters) > a.warmup else []
     if oom:
         status, med, mean, e2e = 'OOM', '', '', ''
@@ -352,7 +395,47 @@ def run_cell(model, seq, mbs, gbs, pol, vp, a):
     return dict(model=model, seq=seq, gbs=gbs, mbs=mbs, M=gbs//mbs, policy=pol,
                 vp=vp_field(pol, vp),
                 median_ms=med, mean_ms=mean, e2e_s=e2e,
-                peak_MB=(round(peak) if peak else ''), status=status)
+                peak_MB=(round(peak) if peak else ''), status=status,
+                wall_s=round(wall_s, 1),
+                startup_s=round(max(0.0, wall_s - sum(iters) / 1000.0), 1),
+                n_iters=len(iters),
+                sched_ms=(round(sched_ms, 1) if sched_ms else ''))
+
+
+def _migrate_csv(path, fields):
+    """Bring an older CSV up to the current CSV_FIELDS.
+
+    WHY THIS IS REQUIRED: csv.DictWriter does not inspect the header of the
+    file it appends to. It writes values positionally against the fieldnames it
+    was constructed with. Appending 16-column rows to a file whose header has
+    12 columns therefore produces a CSV that is silently misaligned from that
+    row onward -- no exception, no warning, and every downstream fit reads
+    garbage. Same failure class as the schedule-builder bias: correct-looking
+    output, wrong numbers.
+
+    Returns True if the file was rewritten.
+    """
+    with open(path, newline='') as f:
+        rd = csv.DictReader(f)
+        old = rd.fieldnames or []
+        if old == list(fields):
+            return False
+        unknown = [c for c in old if c not in fields]
+        if unknown:
+            raise SystemExit(
+                f"{path} has columns absent from CSV_FIELDS: {unknown}. "
+                f"Refusing to migrate -- that would drop measured data. "
+                f"Add them to CSV_FIELDS or point --out at a new file.")
+        rows = list(rd)
+    tmp = path + '.migrating'
+    with open(tmp, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=fields, restval='')
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, '') for k in fields})
+    os.replace(path, path + '.pre-searchcost.bak')
+    os.replace(tmp, path)
+    return True
 
 
 def load_done(path):
@@ -381,10 +464,15 @@ def main():
     a = ap.parse_args()
 
     all_cells = list(cells())
-    done = load_done(a.out)
     new_file = not os.path.exists(a.out)
+    # Must run BEFORE load_done and before opening in append mode.
+    if not new_file and _migrate_csv(a.out, CSV_FIELDS):
+        print(f"migrated {a.out} to the current schema "
+              f"(backup: {a.out}.pre-searchcost.bak)", flush=True)
+    done = load_done(a.out)
     f = open(a.out, 'a', newline='')
-    w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+    w = csv.DictWriter(f, fieldnames=CSV_FIELDS, restval='',
+                       extrasaction='ignore')
     if new_file:
         w.writeheader()
         f.flush()

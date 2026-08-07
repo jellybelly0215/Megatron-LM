@@ -183,7 +183,7 @@ def get_transformer_layer_offset(
                 # ---- ZB-V V자 레이어 배치 ----
                 import os as _os
                 _sched = _os.environ.get('PIPELINE_SCHEDULE')
-                if _sched == 'chimera':
+                if _sched in ('chimera', 'tessel_x'):
                     # Mirror layout, NOT V layout. chunk0 = replica0 stage r,
                     # chunk1 = replica1 stage (d-1-r). Both are full stages, so the
                     # unit is num_layers_per_pipeline_rank (= L/d), NOT

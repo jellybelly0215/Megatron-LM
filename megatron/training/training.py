@@ -2990,7 +2990,7 @@ def train(
             config.param_sync_func = config.param_sync_func[0]
     config.finalize_model_grads_func = finalize_model_grads
     import os as _os
-    if _os.environ.get('PIPELINE_SCHEDULE') == 'chimera':
+    if _os.environ.get('PIPELINE_SCHEDULE') in ('chimera', 'tessel_x'):
         from megatron.core.pipeline_parallel.chimera_replica import (
             wrap_finalize_model_grads)
         config.finalize_model_grads_func = wrap_finalize_model_grads(

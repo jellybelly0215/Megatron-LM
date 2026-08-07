@@ -371,6 +371,87 @@ class Graph:
 # ============================================================================
 # ZB-H1/H2 스케줄 빌더 (우리 executor가 호출하는 진입점)
 # ============================================================================
+def _build_dynapipe_wfc(p, m):
+    """DynaPipe `wait-free-cyclic` compute 스케줄.
+
+    DynaPipe의 execution planner는 schedule_method="dynamic"(기본값)에서
+    valid_schedule_methods를 열거하는데, linear device assignment에서 그 목록은
+        ["wait-free-cyclic"] + ["1F1B"]  (dynapipe/pipe/utils.py)
+    이다. 즉 PP>1 uniform 분할에서 planner가 고르는 스케줄은 정확히 두 개이고,
+    1F1B는 이미 정책 집합에 있으나 wait-free-cyclic은 없다.
+
+    상류 구현(dynapipe.schedule_opt.get_scheduler_class("wait-free-cyclic"))을
+    uniform micro-batch spec으로 돌려 얻은 순서와 byte-identical 검증됨
+    (PP ∈ {2,4,8} × M ∈ {4,8,16,32,64}):
+
+        warmup(rank) = min(2*(p - rank) - 1, m) 개의 F,
+        이후 [B, F] 교대, F 소진 후 잔여 B.
+
+    warmup 깊이 2p-1은 ZB-H2의 activation 예산과 같으나 W 분할이 없다. 즉
+    (예산, 분할) 행렬에서 (2p-1, 분할 없음) 칸을 채운다.
+
+    W는 각 B 직후에 즉시 방출한다. DynaPipe는 B를 분할하지 않으며, 사이에
+    아무것도 없는 B→W는 full backward와 수학적으로 동일하다. executor를
+    수정하지 않고 WeightGradStore.assert_empty()를 만족시키기 위한 표현이다.
+    peak in-flight forward activation은 min(2p-1, m)으로 유지된다(W는
+    activation을 추가로 잡지 않는다).
+    """
+    nodes = []
+    for rank in range(p):
+        warmup = min(2 * (p - rank) - 1, m)
+        seq, nf, nb = [], 0, 0
+        for _ in range(warmup):
+            seq.append(('F', nf))
+            nf += 1
+        while nb < m:
+            seq.append(('B', nb))
+            seq.append(('W', nb))
+            nb += 1
+            if nf < m:
+                seq.append(('F', nf))
+                nf += 1
+        assert nf == m and nb == m, (rank, nf, nb, m)
+        nodes.append(seq)
+    return nodes
+
+
+def _build_1f1b_bw(p, m):
+    """통제 정책: 1F1B 순서 + B,W 인접.
+
+    스케줄(warmup 깊이 p-1-rank, 쌍 순서 F,B)은 stock 1f1b와 완전히 동일하고,
+    backward 경로만 ZB 계열과 같아진다 -- B가 dgrad만 계산해 grad를 먼저 보내고
+    wgrad를 직후 W에서 처리한다.
+
+    존재 이유: zb_h1/zb_h2/zb_v/dynapipe_wfc 의 1f1b 대비 이득에는 두 성분이
+    섞여 있다. (1) 노드 재배치로 bubble을 메우는 효과, (2) B 분할로 grad send가
+    앞당겨져 wgrad가 통신과 겹치는 효과. (2)는 스케줄이 아니라 executor 경로의
+    성질이므로, 스케줄을 고정한 채 (2)만 켠 이 정책과 stock 1f1b 를 비교하면
+    두 성분을 분리할 수 있다. TCP + NCCL_P2P_DISABLE 로 통신 지배적인 환경에서는
+    (2)가 클 수 있다.
+
+    peak activation 은 stock 1f1b 와 동일한 p (W 는 activation 을 추가로 잡지
+    않고, B 직후에 즉시 소비된다).
+
+    논문 표에 싣는 정책이 아니라 ablation 용이다.
+    """
+    nodes = []
+    for rank in range(p):
+        warmup = min(p - 1 - rank, m)
+        seq, nf, nb = [], 0, 0
+        for _ in range(warmup):
+            seq.append(('F', nf))
+            nf += 1
+        while nb < m:
+            if nf < m:
+                seq.append(('F', nf))
+                nf += 1
+            seq.append(('B', nb))
+            seq.append(('W', nb))
+            nb += 1
+        assert nf == m and nb == m, (rank, nf, nb, m)
+        nodes.append(seq)
+    return nodes
+
 
 @functools.lru_cache(maxsize=None)
 def build_zb_schedule(policy, p, m):
@@ -391,6 +472,10 @@ def build_zb_schedule(policy, p, m):
         zb_h2 PP=4 M=8 stage0: FFFFFFFBFWBWBWBWBWBWBWBW
         모든 stage에서 B소비순==F생성순, W소비순==B생성순 (완전 FIFO).
     """
+    if policy == 'dynapipe_wfc':
+        return _build_dynapipe_wfc(p, m)
+    if policy == '1f1b_bw':
+        return _build_1f1b_bw(p, m)
     assert policy in ('zb_h1', 'zb_h2'), f"unsupported policy: {policy}"
     max_mem_unit = p if policy == 'zb_h1' else 2 * p
 
